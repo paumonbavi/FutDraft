@@ -1,1 +1,6 @@
-data/*.db
+services:
+  - type: web
+    name: futdraft
+    runtime: docker
+    plan: free
+    healthCheckPath: /index.html
