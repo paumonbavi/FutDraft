@@ -1,3 +1,35 @@
-<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FutDraft</title>
-<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="style.css"></head>
-<body><header><b>FutDraft</b><button onclick="ranking()">Ranking</button><button onclick="nuevo()">Nuevo draft</button><div id="marca"></div></header><main id="app"></main><div id="modal" hidden></div><script src="app.js"></script></body></html>
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FutDraft</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-in">
+      <button type="button" class="brand" id="btnHome" aria-label="Inicio FutDraft">
+        <span class="brand-crest" aria-hidden="true">FD</span>
+        <span class="brand-txt">Fut<span>Draft</span></span>
+      </button>
+      <nav class="topbar-nav">
+        <button type="button" class="btn btn-ghost" onclick="ranking()">Ranking</button>
+        <button type="button" class="btn btn-gold" onclick="abrirNuevo()">Nuevo draft</button>
+      </nav>
+      <div id="marca" class="marca"></div>
+    </div>
+  </header>
+
+  <main id="app" class="app"></main>
+
+  <div id="picker" class="overlay" hidden></div>
+  <div id="modal" class="overlay" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
