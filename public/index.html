@@ -2,34 +2,42 @@
 <html lang="es">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>FutDraft</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1120">
+  <title>FutDraft — Draft, Química y Torneo</title>
+
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f5c542'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-family='Arial,sans-serif' font-weight='800' font-size='28' fill='%230b1120'%3EFD%3C/text%3E%3C/svg%3E">
+
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://flagcdn.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-in">
-      <button type="button" class="brand" id="btnHome" aria-label="Inicio FutDraft">
-        <span class="brand-crest" aria-hidden="true">FD</span>
-        <span class="brand-txt">Fut<span>Draft</span></span>
+    <div class="topbar-left">
+      <button type="button" class="brand" id="btnHome" title="Volver al estado actual">
+        <span class="brand-badge">FD</span>
+        <span class="brand-name">FutDraft</span>
       </button>
-      <nav class="topbar-nav">
-        <button type="button" class="btn btn-ghost" onclick="ranking()">Ranking</button>
-        <button type="button" class="btn btn-gold" onclick="abrirNuevo()">Nuevo draft</button>
+
+      <nav class="topbar-nav" aria-label="Navegación principal">
+        <button type="button" class="btn btn-sm" onclick="ranking()">Ranking</button>
+        <button type="button" class="btn btn-gold btn-sm" onclick="abrirNuevo()">Nuevo draft</button>
       </nav>
-      <div id="marca" class="marca"></div>
     </div>
+
+    <div id="marca" class="topbar-marca"></div>
   </header>
 
   <main id="app" class="app"></main>
 
-  <div id="picker" class="overlay" hidden></div>
-  <div id="modal" class="overlay" hidden></div>
-  <div id="toast" class="toast" hidden></div>
+  <div id="picker" class="picker-overlay" hidden></div>
+  <div id="modal" class="modal-overlay" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=2" defer></script>
 </body>
 </html>

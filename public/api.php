@@ -1,824 +1,957 @@
 <?php
-require __DIR__ . '/../src/motor.php';
+declare(strict_types=1);
 
-$esHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-    || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
-
-ini_set('session.use_strict_mode', '1');
-ini_set('session.gc_maxlifetime', '604800');
-session_set_cookie_params([
-    'httponly' => true,
-    'secure'   => $esHttps,
-    'samesite' => 'Strict',
-    'lifetime' => 604800,
-    'path'     => '/',
-]);
-session_start();
 header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store, no-cache, must-revalidate');
 
-const BENCH_REQ = [
-    11 => 'POR',
-    12 => 'DEF',
-    13 => 'DEF',
-    14 => 'MED',
-    15 => 'MED',
-    16 => 'ATA',
-    17 => 'ATA',
-];
+require_once dirname(__DIR__) . '/src/datos.php';
+require_once dirname(__DIR__) . '/src/motor.php';
 
-const BLOQUE_POS = [
-    'POR' => ['POR'],
-    'DEF' => ['DFC', 'LI', 'LD', 'CAI', 'CAD'],
-    'MED' => ['MCD', 'MC', 'MCO', 'MI', 'MD'],
-    'ATA' => ['EI', 'ED', 'SD', 'DC'],
-];
-
-const NOMBRES_MGR = [
-    'ES'     => ['C. Ancelotti', 'L. Enrique', 'X. Alonso', 'M. Arteta', 'M. Marcelino'],
-    'GB-ENG' => ['G. Southgate', 'E. Howe', 'F. Lampard', 'S. Gerrard', 'M. Carrick'],
-    'IT'     => ['S. Inzaghi', 'A. Conte', 'L. Spalletti', 'R. De Zerbi', 'T. Motta'],
-    'DE'     => ['J. Nagelsmann', 'T. Tuchel', 'H. Flick', 'J. Klopp', 'M. Rose'],
-    'FR'     => ['Z. Zidane', 'D. Deschamps', 'T. Henry', 'B. Genesio', 'F. Haise'],
-    'PT'     => ['R. Amorim', 'S. Conceição', 'J. Jesus', 'P. Fonseca', 'R. Martínez'],
-    'NL'     => ['A. Slot', 'R. Koeman', 'P. Bosz', 'E. ten Hag', 'F. Rijkaard'],
-    'AR'     => ['L. Scaloni', 'D. Simeone', 'M. Bielsa', 'M. Gallardo', 'M. Pochettino'],
-    'BR'     => ['C. Taffarel', 'D. Júnior', 'F. Diniz', 'T. Motta', 'F. Luís'],
-    'DEF'    => ['Míster Ferrer', 'Coach Walker', 'Mister Conti', 'Trainer Vogel', 'Coach Moreau'],
-];
-
-$in = json_decode(file_get_contents('php://input'), true);
-if (!is_array($in)) $in = [];
-$a = (string) ($in['a'] ?? 'ver');
-$d = &$_SESSION['d'];
-$extra = [];
-
-function rnd(): float {
-    return mt_rand() / mt_getrandmax();
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
 }
 
-function cortarTexto(string $txt, int $max = 20): string {
-    $txt = trim(preg_replace('/\s+/', ' ', $txt) ?? '');
-    if ($txt === '') return 'Anónimo';
-    return function_exists('mb_substr') ? mb_substr($txt, 0, $max, 'UTF-8') : substr($txt, 0, $max);
+const RANKING_RONDAS_PTS = [0, 15, 35, 60, 90, 130];
+const MAX_CAMBIOS = 5;
+
+function responder(array $payload, int $code = 200): never {
+    http_response_code($code);
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
 }
 
-function dbRanking(): PDO {
+function leerEntrada(): array {
+    $raw = file_get_contents('php://input');
+    $json = [];
+    if (is_string($raw) && trim($raw) !== '') {
+        $dec = json_decode($raw, true);
+        if (is_array($dec)) {
+            $json = $dec;
+        }
+    }
+    return array_merge($_GET, $_POST, $json);
+}
+
+function rankingDb(): PDO {
     static $pdo = null;
-    if ($pdo) return $pdo;
-    $dir = __DIR__ . '/../data';
-    if (!is_dir($dir)) mkdir($dir, 0755, true);
-    $pdo = new PDO('sqlite:' . $dir . '/ranking.db');
-    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    $pdo->exec('CREATE TABLE IF NOT EXISTS r (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nombre TEXT NOT NULL,
-        puntos INT NOT NULL,
-        rondas INT NOT NULL,
-        media INT NOT NULL,
-        quimica INT NOT NULL,
-        dif_goles INT NOT NULL DEFAULT 0,
-        formacion TEXT NOT NULL DEFAULT "",
-        fecha TEXT NOT NULL
-    )');
-
-    // Migración automática si ya había una ranking.db antigua sin las columnas nuevas
-    $cols = array_column($pdo->query('PRAGMA table_info(r)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-    if (!in_array('dif_goles', $cols, true)) {
-        $pdo->exec('ALTER TABLE r ADD COLUMN dif_goles INT NOT NULL DEFAULT 0');
-    }
-    if (!in_array('formacion', $cols, true)) {
-        $pdo->exec('ALTER TABLE r ADD COLUMN formacion TEXT NOT NULL DEFAULT ""');
-    }
-    if (!in_array('id', $cols, true)) {
-        // Tabla antigua sin columna id explícita (rowid sigue funcionando)
+    if ($pdo instanceof PDO) {
         return $pdo;
     }
+    $dir = dirname(__DIR__) . '/data';
+    if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+        throw new RuntimeException('No se pudo crear la carpeta data/');
+    }
+    $pdo = new PDO('sqlite:' . $dir . '/ranking.db', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $pdo->exec('
+        CREATE TABLE IF NOT EXISTS ranking (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT NOT NULL,
+            puntos INTEGER NOT NULL,
+            rondas INTEGER NOT NULL,
+            media INTEGER NOT NULL,
+            quimica INTEGER NOT NULL,
+            dif_goles INTEGER NOT NULL,
+            formacion TEXT NOT NULL,
+            fecha TEXT NOT NULL
+        )
+    ');
     return $pdo;
 }
 
-function filaAJugador(array $r): array {
+function draftVacio(): array {
     return [
-        'id'        => (int) $r['id'],
-        'n'         => $r['n'],
-        'pos'       => $r['pos'],
-        'pos_alt'   => json_decode($r['pos_alt'], true) ?: [],
-        'ovr'       => (int) $r['ovr'],
-        'nat'       => $r['nat'],
-        'nat_name'  => $r['nat_name'],
-        'liga'      => $r['liga'],
-        'club'      => $r['club'],
-        'tipo'      => tipoCssCompat($r['tipo']),
-        'tipo_real' => $r['tipo'],
-        'rarity'    => $r['rarity'],
-        'color'     => $r['color'],
-        's'         => json_decode($r['s'], true) ?: [50, 50, 50, 50, 50, 50],
-        'es_por'    => (int) $r['es_por'],
-        'base_key'  => $r['base_key'],
-        'fem'       => (int) $r['fem'],
+        'fase'            => 'inicio',
+        'nombre'          => '',
+        'incluir_fem'     => true,
+        'formacion'       => '4-4-2',
+        'jugadores'       => array_fill(0, 23, null),
+        'cap'             => null,
+        'cap_elegido'     => false,
+        'entrenador'      => null,
+        'opciones'        => [],
+        'op_hueco'        => null,
+        'op_pos'          => '',
+        'tac'             => 'int',
+        'torneo'          => null,
+        'partido'         => null,
+        'ultimo_partido'  => null,
+        'lesionados'      => [],
+        'expulsados'      => [],
+        'salidos'         => [],
+        'amarillas'       => [],
+        'cambios'         => 0,
+        'rondas_ganadas'  => 0,
+        'dif_goles'       => 0,
+        'puntos'          => 0,
+        'rank_id'         => null,
+        'puede_nombrar'   => false,
+        'ok_nombre'       => false,
     ];
 }
 
-function baseKeysUsadas(array $d, array $extraKeys = []): array {
-    $keys = [];
-    foreach ($d['sq'] as $p) {
-        if ($p && !empty($p['base_key'])) $keys[$p['base_key']] = true;
+function &draftActual(): array {
+    if (!isset($_SESSION['futdraft']) || !is_array($_SESSION['futdraft'])) {
+        $_SESSION['futdraft'] = draftVacio();
     }
-    foreach ($extraKeys as $k) {
-        if ($k !== '') $keys[$k] = true;
-    }
-    return array_keys($keys);
+    return $_SESSION['futdraft'];
 }
 
-// Consulta un jugador al azar en SQLite con filtros limpios y sin repetir base_key
-function sacarUno(array $where, array $params, array $excluidos, bool $incluirFem = true): ?array {
-    if (!$incluirFem) {
-        $where[] = 'fem = 0';
+function idsUsados(array $d): array {
+    $ids = [];
+    foreach (($d['jugadores'] ?? []) as $p) {
+        if (is_array($p) && isset($p['id'])) {
+            $ids[] = (int)$p['id'];
+        }
     }
-    if ($excluidos) {
-        $ph = implode(',', array_fill(0, count($excluidos), '?'));
-        $where[] = "base_key NOT IN ($ph)";
-        $params = array_merge($params, $excluidos);
-    }
-    $sql = 'SELECT * FROM players' . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY RANDOM() LIMIT 1';
-    $st = dbJugadores()->prepare($sql);
-    $st->execute($params);
-    $row = $st->fetch(PDO::FETCH_ASSOC);
-    return $row ? filaAJugador($row) : null;
+    return $ids;
 }
 
-function elegirBandaOvr(string $zona): array {
-    $r = mt_rand(1, 100);
-    if ($zona === 'xi') {
-        if ($r <= 15) return [86, 99, true];   // Élite / Iconos / Especiales
-        if ($r <= 43) return [82, 86, false];  // Oro alto
-        if ($r <= 80) return [76, 81, false];  // Oro medio
-        return [68, 75, false];                // Plata / Oro bajo
+function limpiarTexto(string $txt, int $maxLen = 20): string {
+    $clean = trim((string)preg_replace('/\s+/', ' ', $txt));
+    if (function_exists('mb_substr')) {
+        return mb_substr($clean, 0, $maxLen, 'UTF-8');
     }
-    if ($zona === 'banquillo') {
-        if ($r <= 10) return [85, 99, true];
-        if ($r <= 34) return [81, 85, false];
-        if ($r <= 72) return [75, 80, false];
-        return [66, 74, false];
-    }
-    // Reservas
-    if ($r <= 6)  return [84, 99, true];
-    if ($r <= 22) return [79, 84, false];
-    if ($r <= 56) return [73, 78, false];
-    return [62, 72, false];
+    return substr($clean, 0, $maxLen);
 }
 
-function generarCapitan(array $d): array {
-    $fem = (bool) ($d['incluir_fem'] ?? true);
-    $excl = baseKeysUsadas($d);
-    $ops = [];
-    $iconos = 0;
-    $posUsadas = [];
-
-    for ($k = 0; $k < 5; $k++) {
-        $wantSpecial = ($k < 2) || (mt_rand(1, 100) <= 35);
-        $p = null;
-        $where = ['ovr >= 86'];
-        $params = [];
-
-        if ($iconos >= 2) {
-            $where[] = "tipo != 'icono'";
-        } elseif ($wantSpecial && $k === 0) {
-            $where[] = "tipo IN ('icono','heroe','if','future','dfg','potm','star')";
-        } elseif (!$wantSpecial) {
-            $where[] = "tipo IN ('brillante','if','heroe')";
-        }
-
-        if ($posUsadas) {
-            $ph = implode(',', array_fill(0, count($posUsadas), '?'));
-            $wPos = array_merge($where, ["pos NOT IN ($ph)"]);
-            $p = sacarUno($wPos, array_merge($params, $posUsadas), $excl, $fem);
-        }
-        if (!$p) $p = sacarUno($where, $params, $excl, $fem);
-        if (!$p) $p = sacarUno(['ovr >= 85'], [], $excl, $fem);
-        if (!$p) $p = sacarUno([], [], $excl, $fem);
-
-        if ($p) {
-            $ops[] = $p;
-            $excl[] = $p['base_key'];
-            $posUsadas[] = $p['pos'];
-            if ($p['tipo_real'] === 'icono') $iconos++;
-        }
+function rivalActual(array $d): ?array {
+    $t = $d['torneo'] ?? null;
+    if (!$t || !empty($t['fin'])) {
+        return null;
     }
-    return $ops;
-}
-
-function generarOpcionesHueco(array $d, int $slot): array {
-    $fem = (bool) ($d['incluir_fem'] ?? true);
-    $excl = baseKeysUsadas($d);
-    $ops = [];
-    $iconos = 0;
-
-    $esXi = $slot < 11;
-    $esBanq = $slot >= 11 && $slot < 18;
-    $zona = $esXi ? 'xi' : ($esBanq ? 'banquillo' : 'reserva');
-
-    $posObj = $esXi ? FORMACIONES[$d['f']]['p'][$slot][0] : null;
-    $bloqueObj = $esBanq ? (BENCH_REQ[$slot] ?? null) : null;
-
-    for ($k = 0; $k < 5; $k++) {
-        [$lo, $hi, $soloTop] = elegirBandaOvr($zona);
-        $baseWhere = ["ovr BETWEEN ? AND ?"];
-        $baseParams = [$lo, $hi];
-        if ($iconos >= 2) {
-            $baseWhere[] = "tipo != 'icono'";
-        } elseif ($soloTop && mt_rand(1, 100) <= 40) {
-            $baseWhere[] = "tipo NOT IN ('bronce','plata','brillante')";
-        }
-
-        $p = null;
-        if ($esXi && $posObj !== null) {
-            if ($posObj === 'POR') {
-                $p = sacarUno(array_merge($baseWhere, ['es_por = 1']), $baseParams, $excl, $fem);
-                if (!$p) $p = sacarUno(['es_por = 1'], [], $excl, $fem);
-            } else {
-                // 25% de probabilidad de buscar por posición secundaria real (pos_alt)
-                if (mt_rand(1, 100) <= 25) {
-                    $p = sacarUno(array_merge($baseWhere, ['es_por = 0', 'pos_alt LIKE ?']), array_merge($baseParams, ['%"' . $posObj . '"%']), $excl, $fem);
-                }
-                if (!$p) {
-                    $p = sacarUno(array_merge($baseWhere, ['pos = ?']), array_merge($baseParams, [$posObj]), $excl, $fem);
-                }
-                if (!$p) {
-                    $p = sacarUno(array_merge($baseWhere, ['es_por = 0', 'pos_alt LIKE ?']), array_merge($baseParams, ['%"' . $posObj . '"%']), $excl, $fem);
-                }
-                if (!$p) {
-                    $p = sacarUno(['pos = ?'], [$posObj], $excl, $fem);
-                }
-                if (!$p && !empty(POS_CERCANAS[$posObj])) {
-                    $cerc = POS_CERCANAS[$posObj];
-                    $ph = implode(',', array_fill(0, count($cerc), '?'));
-                    $p = sacarUno(["pos IN ($ph)"], $cerc, $excl, $fem);
-                }
-            }
-        } elseif ($esBanq && $bloqueObj !== null) {
-            $listaPos = BLOQUE_POS[$bloqueObj] ?? ['DC'];
-            $ph = implode(',', array_fill(0, count($listaPos), '?'));
-            $p = sacarUno(array_merge($baseWhere, ["pos IN ($ph)"]), array_merge($baseParams, $listaPos), $excl, $fem);
-            if (!$p) $p = sacarUno(["pos IN ($ph)"], $listaPos, $excl, $fem);
-        } else {
-            // Reservas: mayoría jugadores de campo, pequeña opción de portero
-            $filtroCampo = mt_rand(1, 100) <= 10 ? 'es_por = 1' : 'es_por = 0';
-            $p = sacarUno(array_merge($baseWhere, [$filtroCampo]), $baseParams, $excl, $fem);
-            if (!$p) $p = sacarUno([$filtroCampo], [], $excl, $fem);
-        }
-
-        if (!$p) $p = sacarUno(['es_por = 0'], [], $excl, $fem);
-        if (!$p) $p = sacarUno([], [], $excl, $fem);
-
-        if ($p) {
-            $ops[] = $p;
-            $excl[] = $p['base_key'];
-            if ($p['tipo_real'] === 'icono') $iconos++;
-        }
+    $rIdx = (int)($t['ronda'] ?? 0);
+    $match = $t['rondas'][$rIdx][0] ?? null;
+    if (!$match) {
+        return null;
     }
-    return $ops;
-}
-
-function primerHuecoVacio(array $sq): ?int {
-    foreach ($sq as $i => $p) {
-        if (!$p) return $i;
+    if (!empty($match['a']) && empty($match['a']['user'])) {
+        return $match['a'];
+    }
+    if (!empty($match['b']) && empty($match['b']['user'])) {
+        return $match['b'];
     }
     return null;
 }
 
-function entrenadores(array $d): array {
-    $ligasCount = [];
-    $natsCount = [];
-    foreach (array_slice($d['sq'], 0, 11) as $p) {
-        if (!$p) continue;
-        if ($p['liga'] !== 'Iconos') $ligasCount[$p['liga']] = ($ligasCount[$p['liga']] ?? 0) + 1;
-        $natsCount[$p['nat']] = ($natsCount[$p['nat']] ?? 0) + 1;
-    }
-    arsort($ligasCount);
-    arsort($natsCount);
-    $topLigas = array_keys(array_slice($ligasCount, 0, 3, true));
-    $topNats = array_keys(array_slice($natsCount, 0, 3, true));
-
-    // Completar con ligas reales de SQLite para variedad
-    $otrasLigas = dbJugadores()->query("SELECT liga FROM players WHERE liga != 'Iconos' GROUP BY liga ORDER BY COUNT(*) DESC LIMIT 12")->fetchAll(PDO::FETCH_COLUMN);
-    shuffle($otrasLigas);
-    $natsBase = ['ES', 'GB-ENG', 'IT', 'DE', 'FR', 'PT', 'NL', 'AR', 'BR'];
-    shuffle($natsBase);
-
-    $pares = [];
-    $usados = [];
-    $intento = 0;
-    while (count($pares) < 5 && $intento < 40) {
-        $intento++;
-        if (count($pares) < 3 && isset($topLigas[count($pares)])) {
-            $liga = $topLigas[count($pares)];
-            $nat = $topNats[count($pares)] ?? $natsBase[array_rand($natsBase)];
-        } else {
-            $liga = $otrasLigas[array_rand($otrasLigas)];
-            $nat = $natsBase[array_rand($natsBase)];
-        }
-        $key = $liga . '|' . $nat;
-        if (isset($usados[$key])) continue;
-        $usados[$key] = true;
-
-        $poolNombres = NOMBRES_MGR[$nat] ?? NOMBRES_MGR['DEF'];
-        $nombre = $poolNombres[count($pares) % count($poolNombres)];
-        $pares[] = ['n' => $nombre, 'nat' => $nat, 'liga' => $liga];
-    }
-    return $pares;
+function calcularPuntos(array $d, int $rondasGanadas, int $difGoles): int {
+    $res = resumenEquipo($d);
+    $rPts = RANKING_RONDAS_PTS[min(5, max(0, $rondasGanadas))] ?? 0;
+    $dgPts = max(-15, min(35, $difGoles * 3));
+    return max(0, $rPts + $res['media'] + $res['quimica'] + $dgPts);
 }
 
-function torneo(): array {
-    $nombres = [
-        'Atlètic Torrent','Dynamo Turia','Sporting Albufera','Racing Norte','Unión Sur',
-        'Inter Puerto','Real Huerta','CF Mestalla','Olímpic Safor','Deportivo Sierra',
-        'Rovers FC','United Docks','Borussia Nord','Virtus Roma','Olympique Azur',
-        'Benfica Sul','Ajax Oost','Boca Sur','River Norte','Santos Praia',
-        'Celtic Park','Lobos FC','Halcones CF','Titanes FC','Cometas FC',
-        'Ciclones FC','Dragones FC','Toros CF','Águilas FC','Tiburones FC','Panteras FC',
+function guardarRanking(array &$d): void {
+    $res = resumenEquipo($d);
+    $puntos = calcularPuntos($d, (int)$d['rondas_ganadas'], (int)$d['dif_goles']);
+    $d['puntos'] = $puntos;
+
+    $nombre = limpiarTexto((string)($d['nombre'] ?? ''), 20);
+    if ($nombre === '') {
+        $d['puede_nombrar'] = true;
+        $d['ok_nombre'] = false;
+        return;
+    }
+
+    $stmt = rankingDb()->prepare(
+        'INSERT INTO ranking (nombre, puntos, rondas, media, quimica, dif_goles, formacion, fecha)
+         VALUES (:nombre, :puntos, :rondas, :media, :quimica, :dif_goles, :formacion, :fecha)'
+    );
+    $stmt->execute([
+        ':nombre'    => $nombre,
+        ':puntos'    => $puntos,
+        ':rondas'    => (int)$d['rondas_ganadas'],
+        ':media'     => $res['media'],
+        ':quimica'   => $res['quimica'],
+        ':dif_goles' => (int)$d['dif_goles'],
+        ':formacion' => (string)$d['formacion'],
+        ':fecha'     => date('Y-m-d'),
+    ]);
+    $d['rank_id'] = (int)rankingDb()->lastInsertId();
+    $d['puede_nombrar'] = false;
+    $d['ok_nombre'] = true;
+}
+
+function elegirJugadorLinea(array $d, array $grupos, array $excluir = []): ?array {
+    $les = array_flip($d['lesionados'] ?? []);
+    $exp = array_flip($d['expulsados'] ?? []);
+    $excl = array_flip($excluir);
+    $jugs = $d['jugadores'] ?? [];
+    $slots = FORMACIONES[$d['formacion'] ?? '4-4-2']['slots'] ?? FORMACIONES['4-4-2']['slots'];
+
+    $cand = [];
+    for ($i = 0; $i < 11; $i++) {
+        $p = $jugs[$i] ?? null;
+        if (!$p || isset($les[$i]) || isset($exp[$i]) || isset($excl[$i])) {
+            continue;
+        }
+        $pos = $slots[$i][0] ?? 'MC';
+        $g = GRUPO_POS[$pos] ?? 'MED';
+        if (in_array($g, $grupos, true)) {
+            $peso = ($g === 'ATA') ? 4 : (($g === 'MED') ? 2 : 1);
+            $cand[] = ['slot' => $i, 'p' => $p, 'peso' => $peso];
+        }
+    }
+    if (!$cand) {
+        for ($i = 1; $i < 11; $i++) {
+            $p = $jugs[$i] ?? null;
+            if ($p && !isset($les[$i]) && !isset($exp[$i]) && !isset($excl[$i])) {
+                $cand[] = ['slot' => $i, 'p' => $p, 'peso' => 1];
+            }
+        }
+    }
+    if (!$cand) {
+        return null;
+    }
+    $tot = array_sum(array_column($cand, 'peso'));
+    $r = random_int(1, max(1, $tot));
+    $acc = 0;
+    foreach ($cand as $c) {
+        $acc += $c['peso'];
+        if ($r <= $acc) {
+            return $c;
+        }
+    }
+    return $cand[0];
+}
+
+function nombreEstrellaRival(array $riv): string {
+    $ests = $riv['estrellas'] ?? [];
+    if ($ests && is_array($ests)) {
+        return (string)$ests[random_int(0, count($ests) - 1)];
+    }
+    return (string)($riv['n'] ?? 'Rival');
+}
+
+function agregarEventoPartido(array &$p, int $min, string $eq, string $tipo, string $txt, string $jug = ''): void {
+    $p['ev'][] = [
+        'min'  => $min,
+        'eq'   => $eq,
+        'tipo' => $tipo,
+        'txt'  => $txt,
+        'jug'  => $jug,
     ];
-    shuffle($nombres);
-    $vivos = [['n' => 'TU EQUIPO', 'yo' => 1, 'r' => 0]];
-    foreach ($nombres as $nom) {
-        $vivos[] = ['n' => $nom, 'r' => mt_rand(73, 86)];
-    }
-    return ['ronda' => 0, 'vivos' => $vivos, 'hist' => [], 'fin' => false];
 }
 
-function simularPenaltis(array $d, array $riv): array {
-    [, $q] = quimica($d['f'], $d['sq'], $d['mgr']);
-    $por = $d['sq'][0] ?? null;
-    $ovrPor = ($por && ($por['es_por'] ?? 0) === 1) ? $por['ovr'] : 55;
-    $pYo = max(0.58, min(0.84, 0.72 + ($ovrPor - 78) * 0.004 + ($q - 75) * 0.001));
-    $pRiv = max(0.58, min(0.82, 0.72 + ($riv['r'] - 78) * 0.004));
+function simularPenaltis(array $d, array $riv, float $diffFuerza): array {
+    $yo = [];
+    $rv = [];
+    $gYo = 0;
+    $gRv = 0;
 
-    $a = 0; $b = 0;
-    for ($t = 0; $t < 5; $t++) {
-        if (rnd() < $pYo) $a++;
-        if (rnd() < $pRiv) $b++;
-        $quedan = 4 - $t;
-        if (abs($a - $b) > $quedan) break;
-    }
-    while ($a === $b) {
-        $ga = rnd() < $pYo;
-        $gb = rnd() < $pRiv;
-        if ($ga) $a++;
-        if ($gb) $b++;
-    }
-    return [$a, $b, $a > $b];
-}
-
-function cerrarRonda(array &$d, array $g, bool $gano, bool $pen, ?array $penScore): void {
-    $T = &$d['t'];
-    $v = $T['vivos'];
-    $sig = [];
-    $res = [];
-    $d['dif_goles'] = (int) ($d['dif_goles'] ?? 0) + ($g[0] - $g[1]);
-
-    for ($i = 0; $i < count($v); $i += 2) {
-        if ($i === 0) {
-            $r = ['g' => $g, 'w' => $gano ? 0 : 1];
-            $pSc = $penScore;
-        } else {
-            $r = simIA($v[$i], $v[$i + 1]);
-            $pSc = null;
+    $lanzadores = [];
+    $les = array_flip($d['lesionados'] ?? []);
+    $exp = array_flip($d['expulsados'] ?? []);
+    for ($i = 10; $i >= 0; $i--) {
+        $pl = $d['jugadores'][$i] ?? null;
+        if ($pl && !isset($les[$i]) && !isset($exp[$i])) {
+            $lanzadores[] = (string)($pl['nc'] ?? $pl['n']);
         }
-        $res[] = [$v[$i]['n'], $v[$i + 1]['n'], $r['g'], $r['w'], $i === 0 ? $pen : ($r['g'][0] === $r['g'][1]), $pSc];
-        $sig[] = $v[$i + $r['w']];
+    }
+    if (!$lanzadores) {
+        $lanzadores = ['Jugador'];
     }
 
-    $T['hist'][] = $res;
-    $T['vivos'] = $sig;
-    if ($gano) $T['ronda']++;
+    $probYo = max(65, min(85, 76 + (int)round($diffFuerza * 0.7)));
+    $probRv = max(65, min(85, 76 - (int)round($diffFuerza * 0.7)));
 
-    if (!$gano || $T['ronda'] >= 5) {
-        $T['fin'] = $gano ? 'campeon' : 'eliminado';
+    // Ronda inicial de 5 con cierre anticipado matemático
+    for ($k = 0; $k < 5; $k++) {
+        $okY = (random_int(1, 100) <= $probYo);
+        $yo[] = ['ok' => $okY, 'jug' => $lanzadores[$k % count($lanzadores)]];
+        if ($okY) {
+            $gYo++;
+        }
+        $restY = 5 - ($k + 1);
+        $restR = 5 - $k;
+        if ($gYo > $gRv + $restR || $gRv > $gYo + $restY) {
+            break;
+        }
+
+        $okR = (random_int(1, 100) <= $probRv);
+        $rv[] = ['ok' => $okR, 'jug' => nombreEstrellaRival($riv)];
+        if ($okR) {
+            $gRv++;
+        }
+        $restR = 5 - ($k + 1);
+        if ($gYo > $gRv + $restR || $gRv > $gYo + $restY) {
+            break;
+        }
+    }
+
+    // Muerte súbita
+    $k = 5;
+    while ($gYo === $gRv && $k < 12) {
+        $okY = (random_int(1, 100) <= $probYo);
+        $okR = (random_int(1, 100) <= $probRv);
+        $yo[] = ['ok' => $okY, 'jug' => $lanzadores[$k % count($lanzadores)]];
+        $rv[] = ['ok' => $okR, 'jug' => nombreEstrellaRival($riv)];
+        if ($okY) {
+            $gYo++;
+        }
+        if ($okR) {
+            $gRv++;
+        }
+        $k++;
+    }
+
+    if ($gYo === $gRv) {
+        if (random_int(0, 1) === 0) {
+            $gYo++;
+            $yo[] = ['ok' => true, 'jug' => $lanzadores[0]];
+            $rv[] = ['ok' => false, 'jug' => nombreEstrellaRival($riv)];
+        } else {
+            $gRv++;
+            $yo[] = ['ok' => false, 'jug' => $lanzadores[0]];
+            $rv[] = ['ok' => true, 'jug' => nombreEstrellaRival($riv)];
+        }
+    }
+
+    return [
+        'g'    => [$gYo, $gRv],
+        'yo'   => $yo,
+        'riv'  => $rv,
+        'gana' => ($gYo > $gRv) ? 'yo' : 'riv',
+    ];
+}
+
+function finalizarPartido(array &$d, array &$p, array $riv): void {
+    $gYo = (int)$p['g'][0];
+    $gRv = (int)$p['g'][1];
+    $pen = null;
+    $penData = null;
+
+    if ($gYo > $gRv) {
+        $gano = true;
+    } elseif ($gRv > $gYo) {
+        $gano = false;
+    } else {
+        $yoF = resumenEquipo($d);
+        $rvF = fuerzaRival($riv);
+        $diff = ($yoF['f_atq'] + $yoF['f_def']) - ($rvF['f_atq'] + $rvF['f_def']);
+        $penData = simularPenaltis($d, $riv, $diff * 0.5);
+        $pen = $penData['g'][0] . '-' . $penData['g'][1];
+        $gano = ($penData['gana'] === 'yo');
+        agregarEventoPartido(
+            $p,
+            90,
+            $gano ? 'yo' : 'riv',
+            'penaltis',
+            $gano
+                ? "Tanda de penaltis: ¡victoria $pen!"
+                : "Tanda de penaltis: derrota $pen",
+            ''
+        );
+    }
+
+    agregarEventoPartido($p, 90, 'sys', 'fin', "Final del partido: $gYo - $gRv" . ($pen ? " (pen. $pen)" : ''), '');
+
+    $rIdx = (int)($d['torneo']['ronda'] ?? 0);
+    $rondaNombre = RONDAS[$rIdx]['nombre'] ?? 'Partido';
+
+    $match =& $d['torneo']['rondas'][$rIdx][0];
+    $match['ga'] = $gYo;
+    $match['gb'] = $gRv;
+    $match['pen'] = $pen;
+    $match['win'] = $gano ? 'a' : 'b';
+    unset($match);
+
+    resolverRondaIA($d['torneo'], $rIdx);
+
+    $d['dif_goles'] = (int)$d['dif_goles'] + ($gYo - $gRv);
+
+    $d['ultimo_partido'] = [
+        'ronda'    => $rondaNombre,
+        'rival'    => $riv,
+        'g'        => [$gYo, $gRv],
+        'pen'      => $pen,
+        'pen_data' => $penData,
+        'gano'     => $gano,
+        'stats'    => $p['stats'],
+        'ev'       => $p['ev'],
+    ];
+
+    if ($gano) {
+        $d['rondas_ganadas'] = $rIdx + 1;
+        $sig = $rIdx + 1;
+        if (isset($d['torneo']['rondas'][$sig])) {
+            $d['torneo']['rondas'][$sig][0]['a'] = $d['torneo']['rondas'][$rIdx][0]['a'];
+            $d['torneo']['ronda'] = $sig;
+            $d['fase'] = 'torneo';
+        } else {
+            $d['torneo']['fin'] = true;
+            $d['torneo']['campeon'] = true;
+            $d['fase'] = 'fin';
+            guardarRanking($d);
+        }
+    } else {
+        $d['torneo']['fin'] = true;
+        $d['torneo']['campeon'] = false;
         $d['fase'] = 'fin';
-        [, $q] = quimica($d['f'], $d['sq'], $d['mgr']);
-        $m = media($d['sq']);
-        $d['puntos'] = calcularPuntos($T['ronda'], $gano, $m, $q, $d['dif_goles']);
-        $d['nombre_guardado'] = ($d['nombre'] !== '' && $d['nombre'] !== 'Anónimo');
-
-        try {
-            $pdo = dbRanking();
-            $st = $pdo->prepare("INSERT INTO r (nombre, puntos, rondas, media, quimica, dif_goles, formacion, fecha) VALUES (?,?,?,?,?,?,?,date('now'))");
-            $st->execute([$d['nombre'], $d['puntos'], $T['ronda'], $m, $q, $d['dif_goles'], $d['f']]);
-            $d['ranking_id'] = (int) $pdo->lastInsertId();
-        } catch (Throwable $e) {
-            $d['ranking_err'] = 'No se pudo guardar en el ranking.';
-        }
+        guardarRanking($d);
     }
+
+    $d['partido'] = null;
+    $d['lesionados'] = [];
+    $d['expulsados'] = [];
+    $d['salidos'] = [];
+    $d['amarillas'] = [];
+    $d['cambios'] = 0;
 }
 
-function elegirGoleador(array $d): ?array {
-    $pesos = [];
-    $exp = $d['exp'] ?? [];
-    foreach (FORMACIONES[$d['f']]['p'] as $i => $slot) {
-        $p = $d['sq'][$i] ?? null;
-        if (!$p || in_array($p['id'], $exp, true)) continue;
-        $z = $slot[0];
-        $w = match ($z) {
-            'DC'        => 35,
-            'ED', 'EI'  => 20,
-            'MCO', 'SD' => 18,
-            'MD', 'MI'  => 12,
-            'MC'        => 10,
-            'MCD'       => 4,
-            'DFC', 'LD', 'LI', 'CAD', 'CAI' => 2,
-            default     => 0, // POR
-        };
-        if ($w > 0) $pesos[] = [$p, $w];
-    }
-    if (!$pesos) return null;
-    $suma = array_sum(array_column($pesos, 1));
-    $r = mt_rand(1, $suma);
-    foreach ($pesos as [$p, $w]) {
-        $r -= $w;
-        if ($r <= 0) return $p;
-    }
-    return $pesos[0][0];
-}
-
-function elegirJugadorCampo(array $d, array $excluirIds = []): ?array {
-    $pool = [];
-    foreach (array_slice($d['sq'], 0, 11) as $i => $p) {
-        if (!$p || $i === 0) continue;
-        if (in_array($p['id'], $excluirIds, true)) continue;
-        $pool[] = $p;
-    }
-    return $pool ? $pool[array_rand($pool)] : null;
-}
-
-function evObj(int $min, string $tipo, string $lado, string $jugador, string $txt): array {
-    return ['min' => $min, 'tipo' => $tipo, 'lado' => $lado, 'jugador' => $jugador, 'txt' => $txt];
-}
-
-function minuto(array &$d, string $tac): array {
-    $P = &$d['p'];
-    $P['min']++;
-    $m = $P['min'];
-    $P['tac'] = in_array($tac, ['def', 'int', 'ofe'], true) ? $tac : 'int';
-    $ev = [];
-
-    [$atk, $def] = fuerza($d, $P['rojas'][0] ?? 0);
-    $riv = $d['t']['vivos'][1];
-    $rivR = (float) ($P['riv_r'] ?? $riv['r']);
-
-    [$ka, $kd] = match ($P['tac']) {
-        'def' => [0.70, 0.68],
-        'ofe' => [1.38, 1.35],
-        default => [1.0, 1.0],
-    };
-
-    // Posesión dinámica alrededor de la diferencia de nivel y mentalidad
-    $posObj = max(32, min(68, (int) round(50 + ($atk - $rivR) * 1.1 + ($P['tac'] === 'def' ? -5 : ($P['tac'] === 'ofe' ? 4 : 0)))));
-    $P['pos_yo'] = (int) round($P['pos_yo'] * 0.85 + $posObj * 0.15);
-
-    $tirador = elegirGoleador($d);
-    $noDisp = array_merge($d['exp'] ?? [], $d['les'] ?? []);
-
-    // Ataque del usuario
-    if ($tirador && rnd() < prob($atk, $rivR) * $ka) {
-        $P['g'][0]++;
-        $P['tiros'][0]++;
-        $P['puerta'][0]++;
-        $ev[] = evObj($m, 'gol_yo', 'yo', $tirador['n'], "$m' GOL de {$tirador['n']}");
-    } elseif ($tirador && rnd() < 0.055 * $ka) {
-        $P['tiros'][0]++;
-        if (rnd() < 0.45) {
-            $P['puerta'][0]++;
-            $ev[] = evObj($m, 'ocasion_yo', 'yo', $tirador['n'], "$m' Paradón al tiro de {$tirador['n']}");
-        } else {
-            $ev[] = evObj($m, 'ocasion_yo', 'yo', $tirador['n'], "$m' Ocasión de {$tirador['n']}, fuera por poco");
-        }
-    }
-
-    // Ataque del rival
-    if (rnd() < prob($rivR, $def) * $kd) {
-        $P['g'][1]++;
-        $P['tiros'][1]++;
-        $P['puerta'][1]++;
-        $extraTxt = $P['tac'] === 'ofe' ? ' al contraataque' : '';
-        $ev[] = evObj($m, 'gol_riv', 'riv', $riv['n'], "$m' Gol de {$riv['n']}{$extraTxt}");
-    } elseif (rnd() < 0.048 * $kd) {
-        $P['tiros'][1]++;
-        if (rnd() < 0.5) {
-            $P['puerta'][1]++;
-            $ev[] = evObj($m, 'parada_yo', 'riv', $riv['n'], "$m' Buena parada de tu portero ante {$riv['n']}");
-        } else {
-            $ev[] = evObj($m, 'parada_yo', 'riv', $riv['n'], "$m' Remate desviado de {$riv['n']}");
-        }
-    }
-
-    // Tarjetas (sin expulsar dos veces al mismo jugador)
-    if (rnd() < 0.022) {
-        $otro = elegirJugadorCampo($d, $d['exp'] ?? []);
-        if ($otro) {
-            if (rnd() < 0.06 && count($d['exp'] ?? []) < 3) {
-                $d['exp'][] = $otro['id'];
-                $P['rojas'][0]++;
-                $ev[] = evObj($m, 'roja', 'yo', $otro['n'], "$m' Roja directa a {$otro['n']}");
-            } else {
-                $P['amarillas'][0]++;
-                $ev[] = evObj($m, 'amarilla', 'yo', $otro['n'], "$m' Amarilla a {$otro['n']}");
-            }
-        }
-    } elseif (rnd() < 0.015) {
-        $P['amarillas'][1]++;
-    }
-
-    // Lesiones (nunca repite sobre un jugador ya lesionado o expulsado)
-    if (rnd() < 0.0045 && count($d['les'] ?? []) < 2) {
-        $otro = elegirJugadorCampo($d, $noDisp);
-        if ($otro) {
-            $d['les'][] = $otro['id'];
-            $ev[] = evObj($m, 'lesion', 'yo', $otro['n'], "$m' {$otro['n']} se lesiona: cámbialo");
-        }
-    }
-
-    if ($m === 45) {
-        $ev[] = evObj(45, 'descanso', 'sis', '', 'Descanso: puedes hacer cambios y ajustar la táctica');
-    }
-
-    foreach ($ev as $item) {
-        $P['log'][] = $item;
-    }
-    return $ev;
-}
-
-// ---------- RUTEO DE ACCIONES ----------
-
-if ($a === 'ranking') {
-    try {
-        $rows = dbRanking()->query('SELECT nombre, puntos, rondas, media, quimica, dif_goles, formacion, fecha FROM r ORDER BY puntos DESC, id DESC LIMIT 30')->fetchAll(PDO::FETCH_ASSOC);
-        echo json_encode($rows);
-    } catch (Throwable $e) {
-        echo json_encode(['error' => 'No se pudo cargar el ranking: ' . $e->getMessage()]);
-    }
-    exit;
-}
-
-if ($a === 'nuevo') {
-    $forms = array_keys(FORMACIONES);
-    shuffle($forms);
-    $nombre = isset($in['nombre']) && trim((string) $in['nombre']) !== ''
-        ? cortarTexto((string) $in['nombre'])
-        : 'Anónimo';
-    $incluirFem = array_key_exists('incluir_fem', $in) ? (bool) $in['incluir_fem'] : true;
-
-    $d = [
-        'fase'            => 'formacion',
-        'nombre'          => $nombre,
-        'incluir_fem'     => $incluirFem,
-        'formaciones'     => array_slice($forms, 0, 5),
-        'sq'              => array_fill(0, 23, null),
-        'cap'             => null,
-        'cap_elegido'     => false,
-        'op'              => [],
-        'op_hueco'        => null,
-        'op_cache'        => [],
-        'mgr'             => null,
-        'les'             => [],
-        'exp'             => [],
-        'dif_goles'       => 0,
-        'ultimo_log'      => [],
-        'ultimo_partido'  => null,
-        'ranking_id'      => null,
-        'nombre_guardado' => false,
+function nuevoEstadoPartido(): array {
+    return [
+        'min'            => 0,
+        'g'              => [0, 0],
+        'descanso_hecho' => false,
+        'ev'             => [
+            [
+                'min'  => 0,
+                'eq'   => 'sys',
+                'tipo' => 'inicio',
+                'txt'  => '¡Comienza el partido!',
+                'jug'  => '',
+            ],
+        ],
+        'stats'          => [
+            'pos'     => [50, 50],
+            'tiros'   => [0, 0],
+            'puerta'  => [0, 0],
+            'corners' => [0, 0],
+            'faltas'  => [0, 0],
+            'am'      => [0, 0],
+            'rojas'   => [0, 0],
+            'paradas' => [0, 0],
+            'xg'      => [0.0, 0.0],
+        ],
+        'pos_raw'        => 0.0,
+        'goleadores'     => ['yo' => [], 'riv' => []],
+        'lesion_hecha'   => false,
     ];
-} elseif ($d) {
-    $k = (int) ($in['i'] ?? -1);
+}
 
-    if ($a === 'formacion' && $d['fase'] === 'formacion' && in_array($in['f'] ?? '', $d['formaciones'], true)) {
-        $d['f'] = $in['f'];
-        $d['fase'] = 'draft';
-        $d['op_hueco'] = 'cap';
-        $d['op'] = generarCapitan($d);
-    } elseif ($a === 'abrir_hueco' && $d['fase'] === 'draft' && !empty($d['cap_elegido'])) {
-        if ($k >= 0 && $k < 23 && $d['sq'][$k] === null) {
-            if (!isset($d['op_cache'][$k])) {
-                $d['op_cache'][$k] = generarOpcionesHueco($d, $k);
-            }
-            $d['op_hueco'] = $k;
-            $d['op'] = $d['op_cache'][$k];
-        } else {
-            $extra['err'] = 'Ese hueco ya está ocupado.';
+function avanzarMinuto(array &$d, string $tac): array {
+    $riv = rivalActual($d);
+    if (!$riv || !is_array($d['partido'])) {
+        return ['evs' => [], 'acabado' => true];
+    }
+    if (!in_array($tac, ['def', 'int', 'ofe'], true)) {
+        $tac = 'int';
+    }
+    $d['tac'] = $tac;
+
+    $p =& $d['partido'];
+    $prevEvCount = count($p['ev']);
+
+    $p['min'] = (int)$p['min'] + 1;
+    $min = $p['min'];
+
+    $yo = resumenEquipo($d);
+    $rvF = fuerzaRival($riv);
+    [$pGolYo, $pGolRv] = probGolMinuto($yo, $rvF, $tac);
+
+    $modTacPos = match ($tac) {
+        'def'   => -4.0,
+        'ofe'   => 3.0,
+        default => 0.0,
+    };
+    $diffMed = ($yo['med'] - (float)($riv['med'] ?? $riv['r'])) + $modTacPos;
+    $swing = $diffMed * 0.25 + (random_int(-10, 10) * 0.22);
+    $p['pos_raw'] = (float)$p['pos_raw'] * 0.85 + $swing * 0.15;
+    $posYo = (int)round(max(28, min(72, 50 + $p['pos_raw'] * 4.5)));
+    $p['stats']['pos'] = [$posYo, 100 - $posYo];
+
+    $pPuertaYo = min(0.14, $pGolYo * 3.15);
+    $pFueraYo  = min(0.15, $pGolYo * 3.6);
+    $pPuertaRv = min(0.14, $pGolRv * 3.15);
+    $pFueraRv  = min(0.15, $pGolRv * 3.6);
+
+    $rollYo = mt_rand(1, 100000) / 100000.0;
+    if ($rollYo < $pGolYo) {
+        $j = elegirJugadorLinea($d, ['ATA', 'MED']);
+        $jn = $j ? (string)($j['p']['nc'] ?? $j['p']['n']) : 'Delantero';
+        $p['g'][0]++;
+        $p['stats']['tiros'][0]++;
+        $p['stats']['puerta'][0]++;
+        $p['stats']['xg'][0] = round($p['stats']['xg'][0] + (mt_rand(18, 42) / 100.0), 2);
+        $p['goleadores']['yo'][] = ['min' => $min, 'jug' => $jn];
+        agregarEventoPartido($p, $min, 'yo', 'gol', "¡GOL de $jn!", $jn);
+    } elseif ($rollYo < $pGolYo + $pPuertaYo) {
+        $j = elegirJugadorLinea($d, ['ATA', 'MED']);
+        $jn = $j ? (string)($j['p']['nc'] ?? $j['p']['n']) : 'Atacante';
+        $p['stats']['tiros'][0]++;
+        $p['stats']['puerta'][0]++;
+        $p['stats']['paradas'][1]++;
+        $p['stats']['xg'][0] = round($p['stats']['xg'][0] + (mt_rand(8, 22) / 100.0), 2);
+        agregarEventoPartido($p, $min, 'yo', 'tiro_puerta', "Disparo de $jn, buena parada del portero", $jn);
+        if (random_int(1, 100) <= 35) {
+            $p['stats']['corners'][0]++;
         }
-    } elseif ($a === 'cerrar_hueco' && $d['fase'] === 'draft' && !empty($d['cap_elegido'])) {
-        $d['op'] = [];
-        $d['op_hueco'] = null;
-    } elseif ($a === 'elegir' && $d['fase'] === 'draft' && isset($d['op'][$k])) {
-        $p = $d['op'][$k];
+    } elseif ($rollYo < $pGolYo + $pPuertaYo + $pFueraYo) {
+        $j = elegirJugadorLinea($d, ['ATA', 'MED']);
+        $jn = $j ? (string)($j['p']['nc'] ?? $j['p']['n']) : 'Atacante';
+        $p['stats']['tiros'][0]++;
+        $p['stats']['xg'][0] = round($p['stats']['xg'][0] + (mt_rand(3, 9) / 100.0), 2);
+        if (random_int(1, 100) <= 55) {
+            agregarEventoPartido($p, $min, 'yo', 'tiro_fuera', "Ocasión de $jn, se marcha fuera por poco", $jn);
+        }
+        if (random_int(1, 100) <= 22) {
+            $p['stats']['corners'][0]++;
+        }
+    }
 
-        if (empty($d['cap_elegido'])) {
-            $slots = array_column(FORMACIONES[$d['f']]['p'], 0);
-            $mejor = 0;
-            $val = -1;
-            foreach ($slots as $si => $sPos) {
-                $e = encaje($p, $sPos);
-                if ($e > $val) {
-                    $val = $e;
-                    $mejor = $si;
-                }
-            }
-            $d['cap'] = $mejor;
-            $d['cap_elegido'] = true;
-            $d['sq'][$mejor] = $p;
-            $d['op'] = [];
-            $d['op_hueco'] = null;
-            $d['op_cache'] = [];
-        } elseif (is_int($d['op_hueco']) && $d['sq'][$d['op_hueco']] === null) {
-            $slot = $d['op_hueco'];
-            $d['sq'][$slot] = $p;
-            unset($d['op_cache'][$slot]);
+    $rollRv = mt_rand(1, 100000) / 100000.0;
+    if ($rollRv < $pGolRv) {
+        $rn = nombreEstrellaRival($riv);
+        $p['g'][1]++;
+        $p['stats']['tiros'][1]++;
+        $p['stats']['puerta'][1]++;
+        $p['stats']['xg'][1] = round($p['stats']['xg'][1] + (mt_rand(18, 42) / 100.0), 2);
+        $p['goleadores']['riv'][] = ['min' => $min, 'jug' => $rn];
+        agregarEventoPartido($p, $min, 'riv', 'gol', "Gol de $rn ({$riv['n']})", $rn);
+    } elseif ($rollRv < $pGolRv + $pPuertaRv) {
+        $rn = nombreEstrellaRival($riv);
+        $gk = $d['jugadores'][0] ?? null;
+        $gkN = $gk ? (string)($gk['nc'] ?? $gk['n']) : 'tu portero';
+        $p['stats']['tiros'][1]++;
+        $p['stats']['puerta'][1]++;
+        $p['stats']['paradas'][0]++;
+        $p['stats']['xg'][1] = round($p['stats']['xg'][1] + (mt_rand(8, 22) / 100.0), 2);
+        agregarEventoPartido($p, $min, 'riv', 'parada', "¡Paradón de $gkN al tiro de $rn!", $rn);
+        if (random_int(1, 100) <= 35) {
+            $p['stats']['corners'][1]++;
+        }
+    } elseif ($rollRv < $pGolRv + $pPuertaRv + $pFueraRv) {
+        $rn = nombreEstrellaRival($riv);
+        $p['stats']['tiros'][1]++;
+        $p['stats']['xg'][1] = round($p['stats']['xg'][1] + (mt_rand(3, 9) / 100.0), 2);
+        if (random_int(1, 100) <= 55) {
+            agregarEventoPartido($p, $min, 'riv', 'tiro_fuera', "Remate de $rn, fuera por poco", $rn);
+        }
+        if (random_int(1, 100) <= 22) {
+            $p['stats']['corners'][1]++;
+        }
+    }
 
-            // Limpia cachés de otros huecos que contuvieran al mismo futbolista (base_key)
-            foreach ($d['op_cache'] as $ci => $lista) {
-                foreach ($lista as $cand) {
-                    if ($cand['base_key'] === $p['base_key']) {
-                        unset($d['op_cache'][$ci]);
-                        break;
+    $faltaProb = ($tac === 'def') ? 95 : (($tac === 'ofe') ? 80 : 75);
+    if (random_int(1, 1000) <= $faltaProb) {
+        $eq = (random_int(1, 100) <= 50) ? 'yo' : 'riv';
+        $idxEq = ($eq === 'yo') ? 0 : 1;
+        $p['stats']['faltas'][$idxEq]++;
+
+        if (random_int(1, 100) <= 22) {
+            if ($eq === 'yo') {
+                $j = elegirJugadorLinea($d, ['DEF', 'MED']);
+                if ($j) {
+                    $sl = $j['slot'];
+                    $jn = (string)($j['p']['nc'] ?? $j['p']['n']);
+                    $curAm = (int)($d['amarillas'][$sl] ?? 0);
+                    if ($curAm >= 1 && count($d['expulsados']) < 2) {
+                        $d['amarillas'][$sl] = 2;
+                        $d['expulsados'][] = $sl;
+                        $p['stats']['am'][0]++;
+                        $p['stats']['rojas'][0]++;
+                        agregarEventoPartido($p, $min, 'yo', 'roja', "Segunda amarilla y ROJA para $jn", $jn);
+                    } elseif ($curAm === 0) {
+                        $d['amarillas'][$sl] = 1;
+                        $p['stats']['am'][0]++;
+                        agregarEventoPartido($p, $min, 'yo', 'amarilla', "Amarilla para $jn", $jn);
                     }
                 }
-            }
-
-            $d['op'] = [];
-            $d['op_hueco'] = null;
-
-            if (primerHuecoVacio($d['sq']) === null) {
-                $d['fase'] = 'mister';
-                $d['op_hueco'] = 'mgr';
-                $d['op'] = entrenadores($d);
-                $d['op_cache'] = [];
-            }
-        }
-    } elseif ($a === 'elegir' && $d['fase'] === 'mister' && isset($d['op'][$k])) {
-        $d['mgr'] = $d['op'][$k];
-        $d['op'] = [];
-        $d['op_hueco'] = null;
-        $d['t'] = torneo();
-        $d['fase'] = 'equipo';
-    } elseif ($a === 'cambiar' && in_array($d['fase'], ['draft', 'mister', 'equipo', 'partido'], true)) {
-        $j = (int) ($in['j'] ?? -1);
-        if ($k < 0 || $k >= 23 || $j < 0 || $j >= 23 || $k === $j) {
-            $extra['err'] = 'Selección no válida.';
-        } elseif ($d['fase'] === 'partido') {
-            $pK = $d['sq'][$k];
-            $pJ = $d['sq'][$j];
-            $exp = $d['exp'] ?? [];
-            $sal = $d['p']['salidos'] ?? [];
-
-            if (!$pK || !$pJ) {
-                $extra['err'] = 'No puedes mover huecos vacíos durante el partido.';
-            } elseif ($k >= 18 || $j >= 18) {
-                $extra['err'] = 'Los reservas no pueden entrar durante el partido.';
-            } elseif (in_array($pK['id'], $exp, true) || in_array($pJ['id'], $exp, true)) {
-                $extra['err'] = 'Un jugador expulsado no puede ser sustituido.';
-            } elseif ($k < 11 && $j < 11) {
-                // Reordenación táctica entre titulares (no gasta cambio)
-                [$d['sq'][$k], $d['sq'][$j]] = [$d['sq'][$j], $d['sq'][$k]];
-                if ($d['cap'] === $k) $d['cap'] = $j;
-                elseif ($d['cap'] === $j) $d['cap'] = $k;
-            } elseif ($k >= 11 && $j >= 11) {
-                [$d['sq'][$k], $d['sq'][$j]] = [$d['sq'][$j], $d['sq'][$k]];
             } else {
-                // Sustitución titular <-> suplente
-                $iTit = $k < 11 ? $k : $j;
-                $iSup = $k < 11 ? $j : $k;
-                $sale = $d['sq'][$iTit];
-                $entra = $d['sq'][$iSup];
-                if (($d['p']['cambios'] ?? 0) >= ($d['p']['max_cambios'] ?? 5)) {
-                    $extra['err'] = 'Ya has agotado los 5 cambios.';
-                } elseif (in_array($entra['id'], $sal, true)) {
-                    $extra['err'] = 'Ese jugador ya salió del campo.';
+                $rn = nombreEstrellaRival($riv);
+                if (random_int(1, 100) <= 4 && $p['stats']['rojas'][1] < 2) {
+                    $p['stats']['rojas'][1]++;
+                    agregarEventoPartido($p, $min, 'riv', 'roja', "Roja directa para $rn ({$riv['n']})", $rn);
                 } else {
-                    [$d['sq'][$iTit], $d['sq'][$iSup]] = [$d['sq'][$iSup], $d['sq'][$iTit]];
-                    if ($d['cap'] === $iTit) $d['cap'] = $iSup;
-                    $d['p']['cambios']++;
-                    $d['p']['salidos'][] = $sale['id'];
-                    $evSub = evObj($d['p']['min'], 'cambio', 'yo', $entra['n'], "{$d['p']['min']}' Cambio: sale {$sale['n']}, entra {$entra['n']}");
-                    $d['p']['log'][] = $evSub;
-                    $extra['ev'] = [$evSub];
+                    $p['stats']['am'][1]++;
+                    agregarEventoPartido($p, $min, 'riv', 'amarilla', "Amarilla para $rn ({$riv['n']})", $rn);
                 }
             }
-        } else {
-            // En draft, mister y equipo: intercambio libre total (incluso con huecos vacíos)
-            [$d['sq'][$k], $d['sq'][$j]] = [$d['sq'][$j], $d['sq'][$k]];
-            if ($d['cap'] === $k) $d['cap'] = $j;
-            elseif ($d['cap'] === $j) $d['cap'] = $k;
-
-            // Si movimos una carta a un hueco que tenía opciones cacheadas, limpiar ese caché
-            if ($d['sq'][$k] !== null && isset($d['op_cache'][$k])) unset($d['op_cache'][$k]);
-            if ($d['sq'][$j] !== null && isset($d['op_cache'][$j])) unset($d['op_cache'][$j]);
-            if (is_int($d['op_hueco']) && $d['sq'][$d['op_hueco']] !== null) {
-                $d['op'] = [];
-                $d['op_hueco'] = null;
-            }
-        }
-    } elseif ($a === 'jugar' && $d['fase'] === 'equipo') {
-        $riv = $d['t']['vivos'][1];
-        [$rLo, $rHi] = rondaRivalRango((int) $d['t']['ronda']);
-        $rivBlend = (int) max($rLo, min($rHi, round(($riv['r'] + mt_rand($rLo, $rHi)) / 2)));
-
-        $d['fase'] = 'partido';
-        $d['les'] = [];
-        $d['exp'] = [];
-        $d['p'] = [
-            'min'         => 0,
-            'g'           => [0, 0],
-            'tac'         => 'int',
-            'riv_r'       => $rivBlend,
-            'pos_yo'      => 50,
-            'tiros'       => [0, 0],
-            'puerta'      => [0, 0],
-            'amarillas'   => [0, 0],
-            'rojas'       => [0, 0],
-            'cambios'     => 0,
-            'max_cambios' => 5,
-            'salidos'     => [],
-            'log'         => [],
-        ];
-    } elseif ($a === 'minuto' && $d['fase'] === 'partido') {
-        $extra['ev'] = minuto($d, (string) ($in['tac'] ?? 'int'));
-        if ($d['p']['min'] >= 90) {
-            $g = $d['p']['g'];
-            $riv = $d['t']['vivos'][1];
-            $pen = ($g[0] === $g[1]);
-            $penScore = null;
-
-            if ($pen) {
-                [$pa, $pb, $gano] = simularPenaltis($d, $riv);
-                $penScore = [$pa, $pb];
-                $evFin = evObj(90, 'final', 'sis', '', "Final: {$g[0]}-{$g[1]}");
-                $evPen = evObj(90, 'penaltis', $gano ? 'yo' : 'riv', '', "Penaltis: {$pa}-{$pb}" . ($gano ? ' ¡Ganas la tanda!' : ' · Caes en penaltis'));
-                $extra['ev'][] = $evFin;
-                $extra['ev'][] = $evPen;
-                $d['p']['log'][] = $evFin;
-                $d['p']['log'][] = $evPen;
-            } else {
-                $gano = $g[0] > $g[1];
-                $evFin = evObj(90, 'final', 'sis', '', "Final: {$g[0]}-{$g[1]}" . ($gano ? ' · ¡Victoria!' : ' · Derrota'));
-                $extra['ev'][] = $evFin;
-                $d['p']['log'][] = $evFin;
-            }
-
-            $d['ultimo_log'] = $d['p']['log'];
-            $d['ultimo_partido'] = [
-                'rival'     => $riv['n'],
-                'g'         => $g,
-                'pen'       => $pen,
-                'pen_score' => $penScore,
-                'gano'      => $gano,
-                'pos_yo'    => $d['p']['pos_yo'],
-                'tiros'     => $d['p']['tiros'],
-                'puerta'    => $d['p']['puerta'],
-                'amarillas' => $d['p']['amarillas'],
-                'rojas'     => $d['p']['rojas'],
-            ];
-
-            $d['fase'] = 'equipo';
-            $d['les'] = [];
-            $d['exp'] = [];
-            $d['p'] = null;
-            $extra['acabado'] = true;
-            cerrarRonda($d, $g, $gano, $pen, $penScore);
-        }
-    } elseif ($a === 'guardar_nombre' && $d['fase'] === 'fin' && !empty($d['ranking_id'])) {
-        $nuevoNombre = cortarTexto((string) ($in['nombre'] ?? ''));
-        $d['nombre'] = $nuevoNombre;
-        $d['nombre_guardado'] = true;
-        try {
-            $st = dbRanking()->prepare('UPDATE r SET nombre = ? WHERE id = ?');
-            $st->execute([$nuevoNombre, (int) $d['ranking_id']]);
-            $extra['ok_nombre'] = true;
-        } catch (Throwable $e) {
-            $extra['err'] = 'No se pudo actualizar el nombre.';
         }
     }
+
+    if (empty($p['lesion_hecha']) && $min >= 18 && $min <= 78 && count($d['lesionados']) === 0
+        && (int)$d['cambios'] < MAX_CAMBIOS && random_int(1, 1000) <= 4) {
+        $j = elegirJugadorLinea($d, ['ATA', 'MED', 'DEF']);
+        if ($j && $j['slot'] > 0) {
+            $sl = $j['slot'];
+            $jn = (string)($j['p']['nc'] ?? $j['p']['n']);
+            $d['lesionados'][] = $sl;
+            $p['lesion_hecha'] = true;
+            agregarEventoPartido($p, $min, 'yo', 'lesion', "Lesión de $jn: requiere cambio", $jn);
+        }
+    }
+
+    if ($min === 45 && empty($p['descanso_hecho'])) {
+        $p['descanso_hecho'] = true;
+        agregarEventoPartido($p, 45, 'sys', 'descanso', 'Descanso: revisa táctica y haz cambios si quieres', '');
+    }
+
+    $acabado = false;
+    if ($min >= 90) {
+        $acabado = true;
+        finalizarPartido($d, $p, $riv);
+    }
+
+    $evs = $acabado
+        ? array_slice($d['ultimo_partido']['ev'] ?? [], $prevEvCount)
+        : array_slice($d['partido']['ev'] ?? [], $prevEvCount);
+
+    return ['evs' => $evs, 'acabado' => $acabado];
 }
 
-if (!$d) {
-    echo json_encode(['fase' => 'inicio', 'bench_req' => BENCH_REQ]);
-    exit;
+function construirRespuesta(array $d, array $extra = []): array {
+    $form = (string)($d['formacion'] ?? '4-4-2');
+    $qInfo = calcularQuimica($d);
+    $res = resumenEquipo($d);
+    $slots = FORMACIONES[$form]['slots'] ?? FORMACIONES['4-4-2']['slots'];
+    $benchReq = [];
+    for ($i = 11; $i < 18; $i++) {
+        $benchReq[$i] = slotPos($d, $i);
+    }
+
+    $riv = rivalActual($d);
+    $tac = (string)($d['tac'] ?? 'int');
+    $previa = $riv ? probabilidadesPartido($d, $riv, $tac) : null;
+
+    $formacionesMeta = [];
+    foreach (FORMACIONES as $k => $info) {
+        $formacionesMeta[$k] = $info['slots'];
+    }
+
+    $payload = [
+        'fase'           => (string)($d['fase'] ?? 'inicio'),
+        'nombre'         => (string)($d['nombre'] ?? ''),
+        'incluir_fem'    => (bool)($d['incluir_fem'] ?? true),
+        'f'              => $form,
+        'formaciones'    => $formacionesMeta,
+        'pos'            => $slots,
+        'pos_compat'     => POS_COMPAT,
+        'bench_req'      => $benchReq,
+        'sq'             => $d['jugadores'],
+        'cap'            => $d['cap'],
+        'cap_elegido'    => (bool)($d['cap_elegido'] ?? false),
+        'mgr'            => $d['entrenador'],
+        'op'             => $d['opciones'],
+        'op_hueco'       => $d['op_hueco'],
+        'op_pos'         => (string)($d['op_pos'] ?? ''),
+        'q'              => $qInfo['ind'],
+        'encajes'        => $qInfo['encajes'],
+        'links'          => $qInfo['enlaces'],
+        'quimica'        => $res['quimica'],
+        'media'          => $res['media'],
+        'mi_eq'          => $res,
+        'tac'            => $tac,
+        'rival'          => $riv,
+        'previa'         => $previa,
+        't'              => $d['torneo'],
+        'rondas_info'    => RONDAS,
+        'p'              => $d['partido'],
+        'ultimo_partido' => $d['ultimo_partido'],
+        'les'            => array_values($d['lesionados'] ?? []),
+        'exp'            => array_values($d['expulsados'] ?? []),
+        'salidos'        => array_values($d['salidos'] ?? []),
+        'amarillas'      => (object)($d['amarillas'] ?? []),
+        'cambios'        => (int)($d['cambios'] ?? 0),
+        'max_cambios'    => MAX_CAMBIOS,
+        'rondas_ganadas' => (int)($d['rondas_ganadas'] ?? 0),
+        'dif_goles'      => (int)($d['dif_goles'] ?? 0),
+        'puntos'         => (int)($d['puntos'] ?? 0),
+        'puede_nombrar'  => (bool)($d['puede_nombrar'] ?? false),
+        'ok_nombre'      => (bool)($d['ok_nombre'] ?? false),
+        'banderas'       => banderasIso(),
+    ];
+
+    return array_merge($payload, $extra);
 }
 
-$v = $d + $extra;
-// No filtrar opciones cacheadas ni IDs internos al navegador
-unset($v['op_cache'], $v['ranking_id']);
+try {
+    $in = leerEntrada();
+    $accion = (string)($in['a'] ?? 'ver');
+    $d =& draftActual();
 
-if (isset($d['f'])) {
-    [$q, $total, $l] = quimica($d['f'], $d['sq'], $d['mgr']);
-    $v['q'] = $q;
-    $v['quimica'] = $total;
-    $v['links'] = $l;
-    $v['pos'] = FORMACIONES[$d['f']]['p'];
+    switch ($accion) {
+        case 'ver':
+            responder(construirRespuesta($d));
+
+        case 'ranking':
+            $rows = rankingDb()->query(
+                'SELECT nombre, puntos, rondas, media, quimica, dif_goles, formacion, fecha
+                 FROM ranking
+                 ORDER BY puntos DESC, rondas DESC, media DESC, id DESC
+                 LIMIT 50'
+            )->fetchAll();
+            responder($rows);
+
+        case 'nuevo':
+            $nombre = limpiarTexto((string)($in['nombre'] ?? ''), 20);
+            $incluirFem = !array_key_exists('incluir_fem', $in) || filter_var($in['incluir_fem'], FILTER_VALIDATE_BOOLEAN);
+            $_SESSION['futdraft'] = draftVacio();
+            $d =& draftActual();
+            $d['fase'] = 'formacion';
+            $d['nombre'] = $nombre;
+            $d['incluir_fem'] = $incluirFem;
+            responder(construirRespuesta($d));
+
+        case 'formacion':
+            $f = (string)($in['f'] ?? '4-4-2');
+            if (!isset(FORMACIONES[$f])) {
+                responder(['error' => 'Formación no válida'], 400);
+            }
+            $d['formacion'] = $f;
+            $d['jugadores'] = array_fill(0, 23, null);
+            $d['cap'] = null;
+            $d['cap_elegido'] = false;
+            $d['entrenador'] = null;
+            $d['fase'] = 'draft';
+            $capSlot = random_int(1, 10);
+            $reqPos = slotPos($d, $capSlot);
+            $pool = jugadores((bool)$d['incluir_fem']);
+            $d['op_hueco'] = $capSlot;
+            $d['op_pos'] = $reqPos;
+            $d['opciones'] = generarOpciones($pool, [], $reqPos, true, true);
+            responder(construirRespuesta($d));
+
+        case 'abrir_hueco':
+            if (($d['fase'] ?? '') !== 'draft') {
+                responder(['error' => 'No estás en la fase de draft'], 400);
+            }
+            $slot = (int)($in['i'] ?? -1);
+            if ($slot < 0 || $slot > 22) {
+                responder(['error' => 'Hueco no válido'], 400);
+            }
+            if ($d['jugadores'][$slot] !== null) {
+                responder(construirRespuesta($d));
+            }
+            $esCap = (!$d['cap_elegido'] && $slot < 11);
+            $reqPos = slotPos($d, $slot);
+            if ($d['op_hueco'] === $slot && !empty($d['opciones'])) {
+                responder(construirRespuesta($d));
+            }
+            $pool = jugadores((bool)$d['incluir_fem']);
+            $d['op_hueco'] = $slot;
+            $d['op_pos'] = $reqPos;
+            $d['opciones'] = generarOpciones($pool, idsUsados($d), $reqPos, $esCap, $slot < 11);
+            responder(construirRespuesta($d));
+
+        case 'cerrar_hueco':
+            responder(construirRespuesta($d, ['cerrar_picker' => true]));
+
+        case 'elegir':
+            $idx = (int)($in['i'] ?? -1);
+            $fase = (string)($d['fase'] ?? '');
+
+            if ($fase === 'draft') {
+                $slot = $d['op_hueco'];
+                if ($slot === null || !isset($d['opciones'][$idx])) {
+                    responder(['error' => 'Selección no válida'], 400);
+                }
+                $d['jugadores'][$slot] = $d['opciones'][$idx];
+                if (!$d['cap_elegido'] && $slot < 11) {
+                    $d['cap'] = $slot;
+                    $d['cap_elegido'] = true;
+                }
+                $d['opciones'] = [];
+                $d['op_hueco'] = null;
+                $d['op_pos'] = '';
+
+                $llenos = 0;
+                foreach ($d['jugadores'] as $pl) {
+                    if ($pl !== null) {
+                        $llenos++;
+                    }
+                }
+                if ($llenos >= 23) {
+                    $d['fase'] = 'mister';
+                    $d['opciones'] = entrenadoresDraft((bool)$d['incluir_fem'], array_slice($d['jugadores'], 0, 11));
+                }
+                responder(construirRespuesta($d));
+            }
+
+            if ($fase === 'mister') {
+                if (!isset($d['opciones'][$idx])) {
+                    responder(['error' => 'Entrenador no válido'], 400);
+                }
+                $d['entrenador'] = $d['opciones'][$idx];
+                $d['opciones'] = [];
+                $d['op_hueco'] = null;
+                $d['op_pos'] = '';
+                $d['torneo'] = crearCuadroTorneo(equiposRivales());
+                $d['fase'] = 'torneo';
+                responder(construirRespuesta($d));
+            }
+
+            responder(['error' => 'No hay selección activa'], 400);
+
+        case 'cambiar':
+            $i = (int)($in['i'] ?? -1);
+            $j = (int)($in['j'] ?? -1);
+            if ($i < 0 || $i > 22 || $j < 0 || $j > 22 || $i === $j) {
+                responder(['error' => 'Cambio no válido'], 400);
+            }
+            $fase = (string)($d['fase'] ?? '');
+            if (!in_array($fase, ['draft', 'mister', 'torneo', 'partido'], true)) {
+                responder(['error' => 'No se pueden hacer cambios en esta fase'], 400);
+            }
+            if ($d['jugadores'][$i] === null && $d['jugadores'][$j] === null) {
+                responder(construirRespuesta($d));
+            }
+
+            if ($fase === 'partido') {
+                if ($i >= 18 || $j >= 18) {
+                    responder(['error' => 'Los reservas no pueden entrar durante el partido'], 400);
+                }
+                $exp = array_flip($d['expulsados'] ?? []);
+                $sal = array_flip($d['salidos'] ?? []);
+
+                $iCampo = ($i < 11);
+                $jCampo = ($j < 11);
+
+                if ($iCampo !== $jCampo) {
+                    $campo = $iCampo ? $i : $j;
+                    $banq  = $iCampo ? $j : $i;
+
+                    if (isset($exp[$campo])) {
+                        responder(['error' => 'No puedes sustituir a un jugador expulsado'], 400);
+                    }
+                    if (isset($sal[$banq])) {
+                        responder(['error' => 'Ese jugador ya salió del campo'], 400);
+                    }
+                    if ($d['jugadores'][$banq] === null) {
+                        responder(['error' => 'No hay jugador en ese hueco del banquillo'], 400);
+                    }
+                    if ((int)$d['cambios'] >= MAX_CAMBIOS) {
+                        responder(['error' => 'Ya has agotado los ' . MAX_CAMBIOS . ' cambios'], 400);
+                    }
+
+                    $sale = $d['jugadores'][$campo];
+                    $entra = $d['jugadores'][$banq];
+                    $d['jugadores'][$campo] = $entra;
+                    $d['jugadores'][$banq] = $sale;
+                    $d['cambios'] = (int)$d['cambios'] + 1;
+                    $d['salidos'][] = $banq;
+                    $d['lesionados'] = array_values(array_filter($d['lesionados'], fn(int $x) => $x !== $campo));
+                    unset($d['amarillas'][$campo]);
+                    if ($d['cap'] === $campo) {
+                        $d['cap'] = $banq;
+                    }
+                    if (is_array($d['partido'])) {
+                        $nSale = (string)($sale['nc'] ?? $sale['n'] ?? '');
+                        $nEntra = (string)($entra['nc'] ?? $entra['n'] ?? '');
+                        agregarEventoPartido($d['partido'], (int)$d['partido']['min'], 'yo', 'cambio', "Cambio: entra $nEntra por $nSale", $nEntra);
+                    }
+                    responder(construirRespuesta($d));
+                }
+
+                if ($iCampo && $jCampo) {
+                    $tmp = $d['jugadores'][$i];
+                    $d['jugadores'][$i] = $d['jugadores'][$j];
+                    $d['jugadores'][$j] = $tmp;
+
+                    if ($d['cap'] === $i) {
+                        $d['cap'] = $j;
+                    } elseif ($d['cap'] === $j) {
+                        $d['cap'] = $i;
+                    }
+                    $swapFlag = function (array $arr) use ($i, $j): array {
+                        return array_values(array_map(fn(int $x) => $x === $i ? $j : ($x === $j ? $i : $x), $arr));
+                    };
+                    $d['lesionados'] = $swapFlag($d['lesionados']);
+                    $d['expulsados'] = $swapFlag($d['expulsados']);
+                    $ai = $d['amarillas'][$i] ?? null;
+                    $aj = $d['amarillas'][$j] ?? null;
+                    unset($d['amarillas'][$i], $d['amarillas'][$j]);
+                    if ($aj !== null) {
+                        $d['amarillas'][$i] = $aj;
+                    }
+                    if ($ai !== null) {
+                        $d['amarillas'][$j] = $ai;
+                    }
+                    responder(construirRespuesta($d));
+                }
+            }
+
+            $tmp = $d['jugadores'][$i];
+            $d['jugadores'][$i] = $d['jugadores'][$j];
+            $d['jugadores'][$j] = $tmp;
+            if ($d['cap'] === $i) {
+                $d['cap'] = $j;
+            } elseif ($d['cap'] === $j) {
+                $d['cap'] = $i;
+            }
+            if ($fase === 'draft' && $d['op_hueco'] !== null && $d['jugadores'][$d['op_hueco']] !== null) {
+                $d['opciones'] = [];
+                $d['op_hueco'] = null;
+                $d['op_pos'] = '';
+            }
+            responder(construirRespuesta($d));
+
+        case 'tactica':
+            $t = (string)($in['tac'] ?? 'int');
+            if (!in_array($t, ['def', 'int', 'ofe'], true)) {
+                responder(['error' => 'Táctica no válida'], 400);
+            }
+            $d['tac'] = $t;
+            responder(construirRespuesta($d));
+
+        case 'jugar':
+            if (($d['fase'] ?? '') !== 'torneo') {
+                responder(['error' => 'No hay partido pendiente'], 400);
+            }
+            for ($i = 0; $i < 11; $i++) {
+                if ($d['jugadores'][$i] === null) {
+                    responder(['error' => 'Necesitas los 11 titulares para jugar'], 400);
+                }
+            }
+            $riv = rivalActual($d);
+            if (!$riv) {
+                responder(['error' => 'No se encontró rival para esta ronda'], 400);
+            }
+            $d['lesionados'] = [];
+            $d['expulsados'] = [];
+            $d['salidos'] = [];
+            $d['amarillas'] = [];
+            $d['cambios'] = 0;
+            $d['partido'] = nuevoEstadoPartido();
+            $d['fase'] = 'partido';
+            responder(construirRespuesta($d));
+
+        case 'minuto':
+            if (($d['fase'] ?? '') !== 'partido' || !is_array($d['partido'])) {
+                responder(construirRespuesta($d, ['acabado' => true, 'ev' => []]));
+            }
+            $t = (string)($in['tac'] ?? $d['tac'] ?? 'int');
+            $step = avanzarMinuto($d, $t);
+            responder(construirRespuesta($d, [
+                'ev'      => $step['evs'],
+                'acabado' => $step['acabado'],
+            ]));
+
+        case 'guardar_nombre':
+            if (($d['fase'] ?? '') !== 'fin') {
+                responder(['error' => 'El torneo aún no ha terminado'], 400);
+            }
+            $nombre = limpiarTexto((string)($in['nombre'] ?? ''), 20);
+            if ($nombre === '') {
+                responder(['error' => 'Escribe un nombre válido'], 400);
+            }
+            $d['nombre'] = $nombre;
+            if (!empty($d['rank_id'])) {
+                $stmt = rankingDb()->prepare('UPDATE ranking SET nombre = :n WHERE id = :id');
+                $stmt->execute([':n' => $nombre, ':id' => (int)$d['rank_id']]);
+                $d['ok_nombre'] = true;
+                $d['puede_nombrar'] = false;
+            } else {
+                guardarRanking($d);
+            }
+            responder(construirRespuesta($d));
+
+        default:
+            responder(['error' => 'Acción desconocida'], 400);
+    }
+} catch (Throwable $e) {
+    responder(['error' => 'Error del servidor: ' . $e->getMessage()], 500);
 }
-
-$v['media'] = media($d['sq']);
-$v['hueco'] = !empty($d['cap_elegido']) ? primerHuecoVacio($d['sq']) : null;
-$v['bench_req'] = BENCH_REQ;
-$v['info'] = array_map(fn($f) => ['mod' => FORMACIONES[$f]['mod'], 'desc' => FORMACIONES[$f]['desc']], array_combine($d['formaciones'], $d['formaciones']));
-$v['banderas'] = BANDERAS;
-$v['puede_nombrar'] = ($d['fase'] === 'fin' && !empty($d['ranking_id']) && empty($d['nombre_guardado']));
-
-echo json_encode($v, JSON_UNESCAPED_UNICODE);

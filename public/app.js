@@ -1,26 +1,41 @@
 /* =========================================================
-   FutDraft — Cliente Web (PC-First)
+   FutDraft v2 — Cliente Web (PC-First + Responsive)
    ========================================================= */
 let S = {};
 let sel = null;
+let dragSrc = null;
 let tac = 'int';
-let vel = 420;            // ms por minuto en simulación normal
-let vivo = false;         // ¿reloj corriendo?
+let vel = 420;                 // ms por minuto en simulación normal
+let vivo = false;              // ¿reloj de partido corriendo?
 let timer = null;
-let enCurso = false;      // evita peticiones solapadas al backend
+let enCurso = false;           // evita peticiones solapadas
 let toastTimer = null;
-let ocultarMgr = false;   // permite inspeccionar el campo al elegir míster
+let ocultarMgr = false;        // permite inspeccionar plantilla en fase míster
+let ocultarPicker = false;     // oculta selector de 5 cartas sin perder las opciones
 let modalNombreMostrado = false;
+let torneoTab = 'previa';      // 'previa' | 'cuadro' | 'plantilla'
+let partidoTab = 'mc';         // 'mc' | 'campo'
 
-const RONDAS = ['Dieciseisavos', 'Octavos', 'Cuartos', 'Semifinal', 'Final'];
-const RARITIES = new Set(['bronce','plata','comun','brillante','if','icono','heroe','future','dfg','potm','star']);
+const RONDAS_DEF = ['Dieciseisavos', 'Octavos', 'Cuartos', 'Semifinal', 'Final'];
+const RARITIES = new Set([
+  'bronce', 'plata', 'comun', 'brillante', 'if',
+  'icono', 'heroe', 'future', 'dfg', 'potm', 'star', 'especial',
+]);
 const RARITY_TXT = {
-  bronce: 'Bronce', plata: 'Plata', comun: 'Oro Común', brillante: 'Oro Único',
-  if: 'En Forma', icono: 'Icono', heroe: 'Héroe', future: 'Future Stars',
-  dfg: 'Destined for Glory', potm: 'Jugador del Mes', star: 'Star Performer',
+  bronce: 'Bronce',
+  plata: 'Plata',
+  comun: 'Oro Común',
+  brillante: 'Oro Único',
+  if: 'En Forma',
+  icono: 'Icono',
+  heroe: 'Héroe',
+  future: 'Future Stars',
+  dfg: 'Destined for Glory',
+  potm: 'Jugador del Mes',
+  star: 'Star Performer',
+  especial: 'Especial',
 };
 
-// Coordenadas solo para la miniatura del selector de formación
 const FORM_DOTS = {
   '4-4-2':         [[50,89],[14,70],[38,74],[62,74],[86,70],[14,44],[38,49],[62,49],[86,44],[38,18],[62,18]],
   '4-3-3':         [[50,89],[14,69],[38,74],[62,74],[86,69],[28,47],[50,55],[72,47],[18,22],[50,15],[82,22]],
@@ -33,207 +48,491 @@ const FORM_DOTS = {
   '5-3-2':         [[50,89],[12,62],[30,73],[50,76],[70,73],[88,62],[28,47],[50,51],[72,47],[37,17],[63,17]],
 };
 
+const PALETAS_CLUB = [
+  ['#1d4ed8', '#93c5fd'], ['#b91c1c', '#fca5a5'], ['#047857', '#6ee7b7'],
+  ['#6d28d9', '#c4b5fd'], ['#b45309', '#fcd34d'], ['#0f766e', '#5eead4'],
+  ['#be123c', '#fda4af'], ['#334155', '#e2e8f0'], ['#0369a1', '#7dd3fc'],
+];
+
 const $ = id => document.getElementById(id);
-const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
 
 function mapY(y) {
-  if (y >= 85) return 90.5;
-  return +(10.5 + (y - 14) * (60 / 62)).toFixed(1);
+  const n = Number(y);
+  if (!Number.isFinite(n)) return 50;
+  return Math.max(8, Math.min(92, n));
+}
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function nombreRonda(idx) {
+  const info = S.rondas_info && S.rondas_info[idx];
+  if (info && typeof info === 'object' && info.nombre) return info.nombre;
+  if (typeof info === 'string' && info) return info;
+  return RONDAS_DEF[idx] || 'Eliminatoria';
 }
 
 function toast(msg, esError = false) {
   const el = $('toast');
+  if (!el) return;
   el.textContent = msg;
-  el.className = 'toast' + (esError ? ' err' : '');
-  el.hidden = false;
+  el.className = 'toast show' + (esError ? ' err' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 2800);
 }
 
 function pararReloj() {
   vivo = false;
-  clearTimeout(timer);
-  timer = null;
-}
-
-async function api(a, x = {}) {
-  const r = await fetch('api.php', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ a, ...x }),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.json();
-}
-
-async function ir(a, x = {}) {
-  if (enCurso) return;
-  enCurso = true;
-  try {
-    const res = await api(a, x);
-    if (res.err) toast(res.err, true);
-    S = res;
-    if (S.p && S.p.tac) tac = S.p.tac;
-    if (a === 'nuevo') {
-      pararReloj();
-      sel = null;
-      ocultarMgr = false;
-      modalNombreMostrado = false;
-      $('modal').hidden = true;
-    }
-    pintar();
-  } catch (e) {
-    toast('Error de conexión con el servidor', true);
-  } finally {
-    enCurso = false;
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
   }
 }
 
-/* ---------- Camiseta SVG ---------- */
+/* ---------- API ---------- */
+async function api(accion, datos = {}) {
+  const res = await fetch(`api.php?a=${encodeURIComponent(accion)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ a: accion, ...datos }),
+  });
+  let json = null;
+  try {
+    json = await res.json();
+  } catch {
+    json = null;
+  }
+  if (!res.ok) {
+    throw new Error((json && json.error) || `Error HTTP ${res.status}`);
+  }
+  if (json && typeof json === 'object' && !Array.isArray(json) && json.error) {
+    throw new Error(json.error);
+  }
+  return json;
+}
+
+async function ir(accion, datos = {}) {
+  const fasePrev = S.fase;
+  try {
+    const res = await api(accion, datos);
+    S = res || {};
+    if (S.tac && ['def', 'int', 'ofe'].includes(S.tac)) {
+      tac = S.tac;
+    }
+    if (res && res.cerrar_picker) {
+      ocultarPicker = true;
+    } else if (accion === 'abrir_hueco' || accion === 'formacion' || accion === 'nuevo') {
+      ocultarPicker = false;
+    }
+    if (accion === 'nuevo') {
+      pararReloj();
+      sel = null;
+      dragSrc = null;
+      ocultarMgr = false;
+      ocultarPicker = false;
+      modalNombreMostrado = false;
+      torneoTab = 'previa';
+      partidoTab = 'mc';
+      cerrarModal();
+    }
+    if (accion === 'formacion') {
+      ocultarMgr = false;
+      sel = null;
+    }
+    if (accion === 'elegir' && fasePrev === 'mister' && S.fase === 'torneo') {
+      torneoTab = 'previa';
+      ocultarMgr = false;
+    }
+    if (S.fase === 'partido' && fasePrev !== 'partido') {
+      partidoTab = 'mc';
+    }
+    pintar();
+    if (S.fase === 'fin' && S.puede_nombrar && !modalNombreMostrado) {
+      modalNombreMostrado = true;
+      abrirModalNombre();
+    }
+    return true;
+  } catch (err) {
+    toast(err?.message || 'Error de conexión con el servidor', true);
+    return false;
+  }
+}
+
+/* ---------- Banderas, Camisetas y Escudos ---------- */
+function codigoCortoPais(nat) {
+  const clean = String(nat || '').trim();
+  if (!clean) return '??';
+  const partes = clean.split(/\s+/).filter(Boolean);
+  if (partes.length >= 2) return (partes[0][0] + partes[1][0]).toUpperCase();
+  return clean.slice(0, 3).toUpperCase();
+}
+
+function bandera(nat, cls = '') {
+  const raw = String(nat || '').trim();
+  if (!raw) return '';
+  const fb = codigoCortoPais(raw);
+  const iso = String((S.banderas && S.banderas[raw]) || '').toLowerCase();
+  if (/^[a-z]{2}(-[a-z0-9]+)?$/.test(iso)) {
+    const c = cls ? `flag-img ${cls}` : 'flag-img';
+    return `<img class="${c}" src="https://flagcdn.com/w40/${iso}.png" srcset="https://flagcdn.com/w80/${iso}.png 2x" alt="${esc(raw)}" title="${esc(raw)}" loading="lazy" data-fb="${esc(fb)}" onerror="const s=document.createElement('span');s.className='flag-fb';s.textContent=this.dataset.fb;this.replaceWith(s);">`;
+  }
+  return `<span class="flag-fb" title="${esc(raw)}">${esc(fb)}</span>`;
+}
+
 function camisetaSvg(color) {
-  const c = /^#[0-9a-f]{6}$/i.test(color) ? color : '#2b5ea8';
-  return `<svg class="c-kit" viewBox="0 0 64 64" aria-hidden="true">
-    <circle cx="32" cy="18" r="10.5" fill="#d9c2ae"/>
-    <path d="M22 17c1-7 19-7 20 0-3-3-17-3-20 0z" fill="#2b211a" opacity=".78"/>
-    <path d="M10 60 L13 36 L23 28 Q32 34 41 28 L51 36 L54 60 Z" fill="${c}" stroke="rgba(0,0,0,.35)" stroke-width="2"/>
-    <path d="M23 28 Q32 35 41 28" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="2"/>
+  const c = /^#[0-9a-f]{6}$/i.test(String(color || '')) ? color : '#2b5ea8';
+  return `<svg viewBox="0 0 64 64" aria-hidden="true">
+    <path d="M21 16c1-7 21-7 22 0 1 6-2 11-11 11s-12-5-11-11z" fill="#e2cbb5"/>
+    <path d="M21 15c1-8 21-8 22 0-4-3-18-3-22 0z" fill="#2c221b" opacity=".82"/>
+    <path d="M10 59 L13 35 L23 27 Q32 34 41 27 L51 35 L54 59 Z" fill="${c}" stroke="rgba(0,0,0,.38)" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M23 27 Q32 36 41 27" fill="none" stroke="rgba(255,255,255,.6)" stroke-width="2"/>
+    <path d="M13 35 L20 38 L18 59 M51 35 L44 38 L46 59" fill="none" stroke="rgba(0,0,0,.18)" stroke-width="1.5"/>
   </svg>`;
 }
 
-function bandera(nat) {
-  return esc((S.banderas && S.banderas[nat]) || nat || '');
+function hashTexto(txt) {
+  let h = 0;
+  const s = String(txt || 'club');
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+
+function inicialesClub(nombre) {
+  const palabras = String(nombre || 'FC').replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9\s]/g, '').trim().split(/\s+/).filter(Boolean);
+  if (!palabras.length) return 'FC';
+  if (palabras.length === 1) return palabras[0].slice(0, 3).toUpperCase();
+  return palabras.slice(0, 3).map(w => w[0]).join('').toUpperCase();
+}
+
+function escudoSvg(nombre, c1, c2, size = 34) {
+  const pal = PALETAS_CLUB[hashTexto(nombre) % PALETAS_CLUB.length];
+  const col1 = /^#[0-9a-f]{6}$/i.test(String(c1 || '')) ? c1 : pal[0];
+  const col2 = /^#[0-9a-f]{6}$/i.test(String(c2 || '')) ? c2 : pal[1];
+  const ini = inicialesClub(nombre);
+  const fSize = ini.length >= 3 ? 13 : 16;
+  return `<svg class="crest-svg" width="${size}" height="${size}" style="flex:none" viewBox="0 0 48 52" aria-hidden="true">
+    <path d="M24 3 L43 10 V26 C43 38 33 46 24 49 C15 46 5 38 5 26 V10 Z" fill="${col1}" stroke="${col2}" stroke-width="2.6"/>
+    <path d="M24 7 L39 12.5 V25 C39 35 31 42 24 44.6 Z" fill="#ffffff" opacity=".09"/>
+    <text x="24" y="30" text-anchor="middle" font-family="Barlow Condensed, Arial, sans-serif" font-size="${fSize}" font-weight="800" fill="#ffffff" letter-spacing="0.4">${esc(ini)}</text>
+  </svg>`;
+}
+
+/* ---------- Helpers de datos ---------- */
+function rarezaInfo(p) {
+  const raw = String(p?.tipo_real || p?.tipo || '').toLowerCase().trim();
+  if (RARITIES.has(raw)) {
+    return { cls: raw, txt: RARITY_TXT[raw] || p.rarity || '' };
+  }
+  const rTxt = String(p?.rarity || '').toLowerCase();
+  if (rTxt.includes('icon')) return { cls: 'icono', txt: RARITY_TXT.icono };
+  if (rTxt.includes('hero')) return { cls: 'heroe', txt: RARITY_TXT.heroe };
+  if (rTxt.includes('team of the week') || rTxt.includes('totw')) return { cls: 'if', txt: RARITY_TXT.if };
+  if (rTxt.includes('future')) return { cls: 'future', txt: RARITY_TXT.future };
+  if (rTxt.includes('destined')) return { cls: 'dfg', txt: RARITY_TXT.dfg };
+  if (rTxt.includes('potm')) return { cls: 'potm', txt: RARITY_TXT.potm };
+  if (rTxt.includes('star')) return { cls: 'star', txt: RARITY_TXT.star };
+  if (rTxt && rTxt !== 'rare') return { cls: 'especial', txt: p.rarity };
+  const ovr = Number(p?.ovr || 0);
+  if (ovr >= 75) return { cls: 'brillante', txt: RARITY_TXT.brillante };
+  if (ovr >= 65) return { cls: 'plata', txt: RARITY_TXT.plata };
+  return { cls: 'bronce', txt: RARITY_TXT.bronce };
+}
+
+function clubBonito(club) {
+  if (club === 'ICON') return 'Icono';
+  if (club === 'HERO') return 'Héroe';
+  return String(club || '');
+}
+
+function esEscala33() {
+  if (S.quimica_max === 33 || S.q_max === 3) return true;
+  const qList = S.q || [];
+  if ((S.quimica || 0) > 33 || qList.some(v => Number(v) > 3)) return false;
+  const tit = (S.sq || []).slice(0, 11).filter(Boolean).length;
+  return tit >= 6 && qList.length > 0 && qList.every(v => Number(v) <= 3);
+}
+
+function claseChem(v) {
+  const n = Number(v || 0);
+  if (esEscala33()) {
+    return n >= 3 ? 'q-hi' : (n >= 2 ? 'q-mid' : 'q-low');
+  }
+  return n >= 8 ? 'q-hi' : (n >= 5 ? 'q-mid' : 'q-low');
+}
+
+function claseChemTeam(total) {
+  const n = Number(total || 0);
+  if (esEscala33()) return n >= 26 ? '' : (n >= 16 ? 'mid' : 'low');
+  return n >= 80 ? '' : (n >= 50 ? 'mid' : 'low');
+}
+
+function chemBarPct(total) {
+  const n = Number(total || 0);
+  if (esEscala33()) return clamp(Math.round((n / 33) * 100), 0, 100);
+  return clamp(n, 0, 100);
+}
+
+function encajeNivel(slot) {
+  const e = S.encajes && S.encajes[slot];
+  if (e === null || e === undefined) return 3;
+  if (typeof e === 'number') return clamp(e, 0, 3);
+  const s = String(e).toLowerCase();
+  if (s.includes('exact') || s === '3') return 3;
+  if (s.includes('alt') || s === '2') return 2;
+  if (s.includes('compat') || s === '1') return 1;
+  return 0;
+}
+
+function posicionesJugador(p) {
+  const raw = [p?.pos, ...((p && p.pos_alt) || [])].filter(Boolean);
+  return [...new Set(raw)];
+}
+
+function targetClaseSlot(slot) {
+  if (sel === null || sel === slot) return '';
+  const orig = S.sq && S.sq[sel];
+  if (!orig) return '';
+  if (S.fase === 'partido') {
+    if (slot >= 18) return '';
+    if ((S.exp || []).includes(slot)) return '';
+    if (slot >= 11 && (S.salidos || []).includes(slot)) return '';
+  }
+  if (slot >= 11) return '';
+  const reqPos = S.pos?.[slot]?.[0] || '';
+  if (!reqPos) return '';
+  const propias = posicionesJugador(orig);
+  if (propias.includes(reqPos)) return 'target-exact';
+  const compatMap = S.pos_compat || {};
+  const compatibles = propias.flatMap(pos => Array.isArray(compatMap[pos]) ? compatMap[pos] : []);
+  if (compatibles.includes(reqPos)) return 'target-compat';
+  return '';
+}
+
+function parsePrevia(pv) {
+  if (!pv || typeof pv !== 'object') return null;
+  let w = pv.win ?? pv.victoria ?? pv.p_yo ?? pv.g_yo ?? pv.yo ?? null;
+  let d = pv.draw ?? pv.empate ?? pv.p_emp ?? pv.emp ?? null;
+  let l = pv.lose ?? pv.derrota ?? pv.p_riv ?? pv.g_riv ?? pv.riv ?? null;
+  if (w === null || d === null || l === null) return null;
+  w = Number(w); d = Number(d); l = Number(l);
+  if ([w, d, l].some(x => !Number.isFinite(x))) return null;
+  if (w + d + l <= 1.25) {
+    w *= 100; d *= 100; l *= 100;
+  }
+  const sum = w + d + l || 1;
+  const wr = Math.round((w / sum) * 100);
+  const dr = Math.round((d / sum) * 100);
+  const lr = Math.max(0, 100 - wr - dr);
+  let pase = pv.pase ?? pv.p_pase ?? pv.avanzar ?? pv.pass ?? (w + d * 0.5);
+  pase = Number(pase);
+  if (Number.isFinite(pase) && pase <= 1.05 && w + d + l <= 105) pase *= 100;
+  const xgYo = pv.xg_yo ?? pv.lambda_yo ?? pv.l_yo ?? (Array.isArray(pv.xg) ? pv.xg[0] : null);
+  const xgRv = pv.xg_riv ?? pv.lambda_riv ?? pv.l_riv ?? (Array.isArray(pv.xg) ? pv.xg[1] : null);
+  return {
+    win: wr,
+    draw: dr,
+    lose: lr,
+    pase: Number.isFinite(pase) ? clamp(Math.round(pase), 0, 100) : Math.round(wr + dr / 2),
+    xgYo: Number.isFinite(Number(xgYo)) ? Number(xgYo).toFixed(2) : null,
+    xgRv: Number.isFinite(Number(xgRv)) ? Number(xgRv).toFixed(2) : null,
+  };
 }
 
 /* ---------- Render de Cartas ---------- */
-function carta(p, opts = {}) {
-  const {
-    slot = null,
-    q = null,
-    pickIdx = null,
-    grande = false,
-    extraClass = '',
-    subLabel = '',
-  } = opts;
-
+function miniCarta(p, opts = {}) {
+  const { slot, q = null, subLabel = '', bench = false } = opts;
   const les = S.les || [];
   const exp = S.exp || [];
-  const sal = (S.p && S.p.salidos) || [];
+  const sal = S.salidos || [];
+  const amMap = S.amarillas || {};
 
   if (!p) {
     const abrible = S.fase === 'draft' && S.cap_elegido && slot !== null && sel === null;
+    const tieneGuardadas = S.fase === 'draft' && ocultarPicker && S.op_hueco === slot && (S.op || []).length > 0;
+    const esCapPendiente = S.fase === 'draft' && !S.cap_elegido && S.op_hueco === slot;
     const posTxt = slot === null ? '?' : (slot < 11 ? (S.pos?.[slot]?.[0] || '?') : (S.bench_req?.[slot] || 'RES'));
-    const hint = abrible ? 'Elegir' : (sel !== null && S.fase !== 'partido' ? 'Mover aquí' : (slot !== null && slot >= 18 ? 'Reserva' : 'Vacío'));
-    const attrs = slot !== null
-      ? `onclick="tocarHueco(${slot})" ondragover="event.preventDefault()" ondrop="soltar(${slot})"`
-      : '';
-    return `<div class="carta-wrap">
-      <div class="carta vacia ${abrible ? 'abrible' : ''}" ${attrs} title="${esc(posTxt)} · ${esc(hint)}">
-        <div class="carta-in">
-          <div class="vacia-pos">${esc(posTxt)}</div>
-          <div class="vacia-hint">${esc(hint)}</div>
-        </div>
+    const targetCls = slot !== null ? targetClaseSlot(slot) : '';
+    const emptyCls = [
+      'slot-empty',
+      bench ? 'bench-empty' : '',
+      (esCapPendiente || tieneGuardadas) ? 'cap-next' : '',
+    ].filter(Boolean).join(' ');
+    const wrapCls = ['card-wrap', targetCls].filter(Boolean).join(' ');
+    const hint = tieneGuardadas ? 'Retomar 5 opciones' : (abrible ? 'Elegir carta' : (sel !== null && S.fase !== 'partido' ? 'Mover aquí' : 'Vacío'));
+
+    return `<div class="${wrapCls}" onclick="tocarHueco(${slot})" ondragover="dragSobre(event)" ondragleave="dragFuera(event)" ondrop="soltar(event,${slot})" title="${esc(posTxt)} · ${esc(hint)}">
+      <div class="${emptyCls}">
+        ${(abrible || esCapPendiente || tieneGuardadas) ? '<span class="plus">+</span>' : ''}
+        <span class="pos-lbl">${esc(posTxt)}</span>
       </div>
-      ${subLabel ? `<div class="slot-lbl">${esc(subLabel)}</div>` : ''}
+      ${subLabel ? `<span class="sub-req-pill">${esc(subLabel)}</span>` : ''}
     </div>`;
   }
 
-  const tipoRaw = p.tipo_real || p.tipo || 'comun';
-  const tipo = RARITIES.has(tipoRaw) ? tipoRaw : 'comun';
-  const estaLes = les.includes(p.id);
-  const estaExp = exp.includes(p.id);
-  const estaSal = S.fase === 'partido' && slot !== null && slot >= 11 && sal.includes(p.id);
+  const rar = rarezaInfo(p);
+  const estaLes = slot !== null && les.includes(slot);
+  const estaExp = slot !== null && exp.includes(slot);
+  const estaSal = S.fase === 'partido' && slot !== null && slot >= 11 && sal.includes(slot);
   const noSub = S.fase === 'partido' && slot !== null && slot >= 18;
   const esCap = slot !== null && S.cap === slot;
+  const numAm = slot !== null ? Number(amMap[slot] || 0) : 0;
 
+  const targetCls = slot !== null ? targetClaseSlot(slot) : '';
   const wrapCls = [
-    'carta-wrap',
-    grande && p.ovr >= 85 ? 'top' : '',
-    slot !== null && sel === slot ? 'sel' : '',
-    estaLes ? 'lesion' : '',
-    estaExp ? 'expulsado' : '',
-    estaSal ? 'salido' : '',
-    noSub ? 'no-sub' : '',
-    extraClass,
+    'card-wrap',
+    slot !== null && sel === slot ? 'selected' : '',
+    targetCls,
+    (estaSal || noSub) ? 'is-out' : '',
+    estaExp ? 'is-exp' : '',
   ].filter(Boolean).join(' ');
 
-  const attrs = pickIdx !== null
-    ? `onclick="elegirOpcion(${pickIdx})"`
-    : (slot !== null
-      ? `draggable="true" onclick="tocarHueco(${slot})" ondragstart="iniciarDrag(event,${slot})" ondragend="if(sel!==null){sel=null;pintar()}" ondragover="event.preventDefault()" ondrop="soltar(${slot})"`
-      : '');
+  const draggable = slot !== null && !(S.fase === 'partido' && (slot >= 18 || estaExp || estaSal));
+  const clubShort = clubBonito(p.club);
+  const enc = (slot !== null && slot < 11) ? encajeNivel(slot) : 3;
+  const nc = p.nc || p.n || '';
 
-  const statsLbl = p.es_por ? ['EST','PAR','SAQ','REF','VEL','POS'] : ['RIT','TIR','PAS','REG','DEF','FIS'];
-  const statsHtml = (p.s || []).map((v, i) => `<span>${Number(v)}<small>${statsLbl[i]}</small></span>`).join('');
-  const alts = (p.pos_alt || []).filter(x => x && x !== p.pos).slice(0, 3);
-  const altsHtml = alts.length ? `<div class="c-alts">${alts.map(a => `<span class="alt-chip">${esc(a)}</span>`).join('')}</div>` : '';
+  let badges = '';
+  if (esCap) badges += `<span class="c-badge cap" title="Capitán">C</span>`;
+  if (estaExp || numAm >= 2) badges += `<span class="c-badge roja" title="Expulsado"></span>`;
+  else if (estaLes) badges += `<span class="c-badge les" title="Lesionado: haz un cambio">+</span>`;
+  else if (numAm === 1) badges += `<span class="c-badge am" title="Tarjeta amarilla"></span>`;
+  if (estaSal) badges += `<span class="c-badge out">SALIÓ</span>`;
 
-  const clubShort = p.club === 'HERO' ? 'Héroe' : (p.club === 'ICON' ? 'Icono' : p.club);
-  const statusTxt = estaExp ? ' · Expulsado' : (estaLes ? ' · Lesionado' : (estaSal ? ' · Ya sustituido' : ''));
-  const titleTxt = `${p.n} (${p.pos}${alts.length ? '/' + alts.join(',') : ''}) · ${p.ovr} · ${clubShort} · ${p.liga}${q !== null ? ` · Química ${q}/10` : ''}${statusTxt}`;
+  const alts = (p.pos_alt || []).filter(x => x && x !== p.pos);
+  const statusTxt = estaExp ? ' · Expulsado' : (estaLes ? ' · Lesionado' : (estaSal ? ' · Ya salió' : (noSub ? ' · Reserva' : '')));
+  const titleTxt = `${p.n} (${p.pos}${alts.length ? '/' + alts.join(',') : ''}) · ${p.ovr} · ${clubShort} · ${p.liga || ''}${q !== null ? ` · Q ${q}` : ''}${statusTxt}`;
 
-  let qHtml = '';
-  if (q !== null) {
-    const qCls = q >= 8 ? 'q-alta' : (q >= 5 ? 'q-media' : 'q-baja');
-    qHtml = `<div class="q-pill ${qCls}">Q ${q}</div>`;
-  }
+  const qHtml = q !== null
+    ? `<span class="chem-pill ${claseChem(q)}">Q ${Number(q)}</span>`
+    : '';
 
-  const capBadge = esCap ? `<span class="badge-cap" title="Capitán">C</span>` : '';
-  const estBadge = estaExp
-    ? `<span class="badge-est" title="Expulsado">🟥</span>`
-    : (estaLes ? `<span class="badge-est" title="Lesionado">🚑</span>` : '');
-
-  return `<div class="${wrapCls}">
-    ${capBadge}${estBadge}
-    <div class="carta ${tipo}" ${attrs} title="${esc(titleTxt)}">
-      <div class="carta-in">
-        <div class="c-top">
-          <div class="c-rat">
-            <span class="c-ovr">${Number(p.ovr)}</span>
-            <span class="c-pos">${esc(p.pos)}</span>
-          </div>
-          ${camisetaSvg(p.color)}
+  return `<div class="${wrapCls}" ${draggable ? `draggable="true" ondragstart="iniciarDrag(event,${slot})" ondragend="finDrag()"` : ''} onclick="tocarHueco(${slot})" ondragover="dragSobre(event)" ondragleave="dragFuera(event)" ondrop="soltar(event,${slot})" title="${esc(titleTxt)}">
+    ${badges}
+    <div class="fut-mini r-${rar.cls} ${bench ? 'bench-size' : ''}">
+      <div class="fm-top">
+        <div class="fm-ratcol">
+          <span class="fm-ovr">${Number(p.ovr)}</span>
+          <span class="fm-pos enc-${enc}">${esc(p.pos)}</span>
         </div>
-        ${altsHtml}
-        <div class="c-name">${esc(p.n)}</div>
-        <div class="c-meta"><span>${bandera(p.nat)}</span><span>${esc(clubShort)}</span></div>
-        <div class="c-liga">${esc(p.liga)}</div>
-        <div class="c-st">${statsHtml}</div>
-        <div class="c-rarity">${esc(RARITY_TXT[tipo] || p.rarity || '')}</div>
+        <div class="fm-kit">${camisetaSvg(p.color)}</div>
+      </div>
+      <div class="fm-name">${esc(nc)}</div>
+      <div class="fm-meta">
+        ${bandera(p.nat, 'sm')}
+        <span class="fm-club">${esc(clubShort)}</span>
       </div>
     </div>
     ${qHtml}
-    ${subLabel ? `<div class="slot-lbl">${esc(subLabel)}</div>` : ''}
+    ${subLabel ? `<span class="sub-req-pill">${esc(subLabel)}</span>` : ''}
   </div>`;
 }
 
-/* ---------- Interacción: Clic y Drag & Drop ---------- */
+function cartaGrandeOpcion(p, idx) {
+  const rar = rarezaInfo(p);
+  const clubShort = clubBonito(p.club);
+  const alts = (p.pos_alt || []).filter(x => x && x !== p.pos).slice(0, 3);
+  const posChips = `<div class="pos-chips">
+    <span class="pos-chip main">${esc(p.pos)}</span>
+    ${alts.map(a => `<span class="pos-chip">${esc(a)}</span>`).join('')}
+  </div>`;
+  const esPor = Boolean(p.es_por || p.pos === 'POR' || p.pos === 'GK');
+  const statsLbl = esPor ? ['EST', 'PAR', 'SAQ', 'REF', 'VEL', 'POS'] : ['RIT', 'TIR', 'PAS', 'REG', 'DEF', 'FIS'];
+  const statsHtml = (p.s || []).slice(0, 6).map((v, i) => `<span>${Number(v)}<small>${statsLbl[i]}</small></span>`).join('');
+
+  return `<button type="button" class="opt-card r-${rar.cls}" onclick="elegirOpcion(${idx})">
+    <div class="oc-top">
+      <div class="oc-rating">
+        <span class="oc-ovr">${Number(p.ovr)}</span>
+        <span class="oc-pos">${esc(p.pos)}</span>
+        <div class="oc-badges">${bandera(p.nat)}</div>
+      </div>
+      <div class="oc-kit">${camisetaSvg(p.color)}</div>
+    </div>
+    ${posChips}
+    <div class="oc-info">
+      <div class="oc-name">${esc(p.n)}</div>
+      <div class="oc-club-row">
+        ${escudoSvg(clubShort, p.color, '#ffffff', 16)}
+        <span>${esc(clubShort)}</span>
+      </div>
+      <div class="oc-league">${esc(p.liga || '')}</div>
+    </div>
+    ${statsHtml ? `<div class="oc-stats">${statsHtml}</div>` : ''}
+    <div class="oc-rarity">${esc(rar.txt)}</div>
+  </button>`;
+}
+
+/* ---------- Drag & Drop / Cambios ---------- */
 function iniciarDrag(ev, i) {
-  sel = i;
+  dragSrc = i;
   if (ev.dataTransfer) {
     ev.dataTransfer.setData('text/plain', String(i));
     ev.dataTransfer.effectAllowed = 'move';
   }
 }
 
-async function soltar(i) {
-  if (sel === null || sel === i) { sel = null; pintar(); return; }
-  const desde = sel;
+function finDrag() {
+  dragSrc = null;
+  document.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+}
+
+function dragSobre(ev) {
+  ev.preventDefault();
+  const el = ev.currentTarget;
+  if (el && el.classList) el.classList.add('drag-over');
+}
+
+function dragFuera(ev) {
+  const el = ev.currentTarget;
+  if (el && el.classList) el.classList.remove('drag-over');
+}
+
+async function soltar(ev, j) {
+  ev.preventDefault();
+  if (ev.currentTarget && ev.currentTarget.classList) ev.currentTarget.classList.remove('drag-over');
+  let desde = dragSrc;
+  if (desde === null && ev.dataTransfer) {
+    const raw = ev.dataTransfer.getData('text/plain');
+    if (raw !== '' && !Number.isNaN(Number(raw))) desde = Number(raw);
+  }
+  dragSrc = null;
   sel = null;
-  await realizarCambio(desde, i);
+  if (desde === null || desde === j) return;
+  await realizarCambio(desde, j);
 }
 
 async function tocarHueco(i) {
-  if (!['draft', 'mister', 'equipo', 'partido'].includes(S.fase)) return;
+  if (!['draft', 'mister', 'torneo', 'partido'].includes(S.fase)) return;
 
-  if (S.fase === 'draft' && sel === null && S.sq[i] === null) {
-    if (!S.cap_elegido) return;
+  if (S.fase === 'draft' && sel === null && !S.sq[i]) {
+    if (!S.cap_elegido) {
+      ocultarPicker = false;
+      pintar();
+      return;
+    }
+    ocultarPicker = false;
     await ir('abrir_hueco', { i });
     return;
   }
 
   if (S.fase === 'partido') {
-    if (i >= 18) { toast('Los reservas no pueden entrar en el partido.', true); return; }
+    if (i >= 18) {
+      toast('Los reservas no pueden entrar durante el partido', true);
+      return;
+    }
     if (!S.sq[i]) return;
+    if (sel === null && i < 11 && (S.exp || []).includes(i)) {
+      toast('Un jugador expulsado no puede ser sustituido', true);
+      return;
+    }
+    if (sel === null && i >= 11 && (S.salidos || []).includes(i)) {
+      toast('Ese jugador ya salió del campo', true);
+      return;
+    }
   }
 
   if (sel === null) {
@@ -254,22 +553,10 @@ async function tocarHueco(i) {
 }
 
 async function realizarCambio(i, j) {
-  if (S.fase === 'partido') {
-    try {
-      const res = await api('cambiar', { i, j });
-      if (res.err) {
-        toast(res.err, true);
-      } else {
-        S = res;
-        if (res.ev && res.ev.length) toast(res.ev[0].txt);
-      }
-      pintar();
-    } catch {
-      toast('No se pudo realizar el cambio', true);
-    }
-    return;
+  const ok = await ir('cambiar', { i, j });
+  if (ok && S.fase === 'partido') {
+    toast('Cambio realizado');
   }
-  await ir('cambiar', { i, j });
 }
 
 function cancelarSeleccion() {
@@ -278,55 +565,39 @@ function cancelarSeleccion() {
 }
 
 async function elegirOpcion(idx) {
-  ocultarMgr = false;
+  ocultarPicker = false;
   await ir('elegir', { i: idx });
 }
 
 async function cerrarHueco() {
+  ocultarPicker = true;
   await ir('cerrar_hueco');
 }
 
-/* ---------- Render de Campo y Paneles ---------- */
+/* ---------- Campo, Panel y Banquillo ---------- */
 function campoHtml() {
-  const linkColor = ['#ef4444', '#f59e0b', '#22c55e', '#34f5a5'];
-  const pts = (S.pos || []).map(([z, x, y]) => [z, x, mapY(y)]);
-
+  const pts = (S.pos || []).map(([z, x, y]) => [z, Number(x), mapY(y)]);
   const lineas = (S.links || []).map(([a, b, v]) => {
-    const isHyper = v === 3;
-    const stroke = v === null ? 'rgba(255,255,255,0.2)' : linkColor[v];
-    const width = isHyper ? 4.5 : (v === null ? 2.5 : 3.5);
-    return `<line class="${isHyper ? 'hyperlink' : ''}" x1="${pts[a][1]}%" y1="${pts[a][2]}%" x2="${pts[b][1]}%" y2="${pts[b][2]}%" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round"/>`;
+    if (!pts[a] || !pts[b]) return '';
+    const vCls = (v === null || v === undefined || v < 0) ? 'v-1' : `v${clamp(Number(v), 0, 3)}`;
+    return `<line class="link-line ${vCls}" x1="${pts[a][1]}" y1="${pts[a][2]}" x2="${pts[b][1]}" y2="${pts[b][2]}"/>`;
   }).join('');
 
-  const huecos = pts.map(([z, x, y], i) => {
-    return `<div class="hueco" style="left:${x}%;top:${y}%">
-      ${carta(S.sq[i], { slot: i, q: S.sq[i] ? (S.q?.[i] ?? 0) : null })}
-    </div>`;
-  }).join('');
+  const huecos = pts.map(([, x, y], i) => `<div class="slot" style="left:${x}%;top:${y}%">
+    ${miniCarta(S.sq?.[i] || null, { slot: i, q: S.sq?.[i] ? (S.q?.[i] ?? 0) : null })}
+  </div>`).join('');
 
-  return `<div class="campo-frame">
-    <div class="campo">
-      <div class="campo-marcas">
-        <div class="linea-media"></div>
-        <div class="circulo-centro"></div>
-        <div class="punto-centro"></div>
-        <div class="area-sup"></div>
-        <div class="area-chica-sup"></div>
-        <div class="area-inf"></div>
-        <div class="area-chica-inf"></div>
-      </div>
-      <svg class="links-svg">${lineas}</svg>
-      ${huecos}
+  return `<div class="pitch">
+    <div class="pitch-lines">
+      <div class="pitch-mid"></div>
+      <div class="pitch-circle"></div>
+      <div class="pitch-box-top"></div>
+      <div class="pitch-goal-top"></div>
+      <div class="pitch-box-bot"></div>
+      <div class="pitch-goal-bot"></div>
     </div>
-    <div class="campo-leyenda">
-      <span>Formación: <strong>${esc(S.f)}</strong></span>
-      <div class="leyenda-links">
-        <span><i style="background:#ef4444"></i>Rojo</span>
-        <span><i style="background:#f59e0b"></i>Naranja</span>
-        <span><i style="background:#22c55e"></i>Verde</span>
-        <span><i style="background:#34f5a5;box-shadow:0 0 5px #34f5a5"></i>Hiperlink</span>
-      </div>
-    </div>
+    <svg class="pitch-links" viewBox="0 0 100 100" preserveAspectRatio="none">${lineas}</svg>
+    ${huecos}
   </div>`;
 }
 
@@ -336,7 +607,7 @@ function misterBoxHtml() {
       <div class="mister-ico">👔</div>
       <div>
         <b>${esc(S.mgr.n)}</b>
-        <small>${bandera(S.mgr.nat)} ${esc(S.mgr.liga)} · +1 química país/liga</small>
+        <small>${bandera(S.mgr.nat, 'sm')} ${esc(S.mgr.liga || '')} · +1 química país/liga</small>
       </div>
     </div>`;
   }
@@ -347,7 +618,7 @@ function misterBoxHtml() {
         <b>Entrenador pendiente</b>
         <small>Elige tu técnico para sumar química</small>
       </div>
-      <button class="btn btn-gold btn-sm" onclick="ocultarMgr=false;pintar()">Elegir</button>
+      <button type="button" class="btn btn-gold btn-sm" onclick="ocultarMgr=false;pintar()">Elegir</button>
     </div>`;
   }
   return '';
@@ -356,177 +627,72 @@ function misterBoxHtml() {
 function benchResHtml() {
   const banq = [];
   for (let i = 11; i < 18; i++) {
-    banq.push(carta(S.sq[i], { slot: i, subLabel: S.bench_req?.[i] || '' }));
+    banq.push(miniCarta(S.sq?.[i] || null, { slot: i, subLabel: S.bench_req?.[i] || '', bench: true }));
   }
   const res = [];
   for (let i = 18; i < 23; i++) {
-    res.push(carta(S.sq[i], { slot: i }));
+    res.push(miniCarta(S.sq?.[i] || null, { slot: i, bench: true }));
   }
+  const cambInfo = S.fase === 'partido'
+    ? `Cambios: ${S.cambios || 0}/${S.max_cambios || 5}`
+    : '1 POR · 2 DEF · 2 MED · 2 ATA';
+
   return `<div class="panel-box">
-      <div class="panel-title">Banquillo <small>1 POR · 2 DEF · 2 MED · 2 ATA</small></div>
-      <div class="bench-grid">${banq.join('')}</div>
-    </div>
-    <div class="panel-box">
-      <div class="panel-title">Reservas <small>${S.fase === 'partido' ? 'No jugables en partido' : '5 huecos libres'}</small></div>
-      <div class="res-grid">${res.join('')}</div>
-    </div>`;
+    <div class="panel-title">Banquillo <small>${esc(cambInfo)}</small></div>
+    <div class="bench-grid">${banq.join('')}</div>
+  </div>
+  <div class="panel-box">
+    <div class="panel-title">Reservas <small>${S.fase === 'partido' ? 'No jugables en partido' : '5 huecos libres'}</small></div>
+    <div class="res-grid">${res.join('')}</div>
+  </div>`;
 }
 
 function panelResumenHtml() {
   const llenos = (S.sq || []).filter(Boolean).length;
   const chem = S.quimica || 0;
+  const eq = S.mi_eq || {};
+  const atq = Math.round(eq.atq ?? eq.f_atq ?? S.media ?? 0);
+  const med = Math.round(eq.med ?? S.media ?? 0);
+  const def = Math.round(eq.def ?? eq.f_def ?? S.media ?? 0);
+
   let ayuda = '';
   if (sel !== null) {
-    ayuda = `<strong>Carta seleccionada:</strong> pulsa otro hueco <button class="btn btn-sm btn-ghost" onclick="cancelarSeleccion()">Cancelar</button>`;
+    ayuda = `<span><strong>Carta seleccionada:</strong> pulsa otro hueco</span><button type="button" class="btn btn-sm btn-ghost" onclick="cancelarSeleccion()">Cancelar</button>`;
   } else if (S.fase === 'draft') {
-    ayuda = S.cap_elegido ? `Pulsa cualquier hueco libre para elegir carta` : `Elige tu capitán para empezar`;
-  } else if (S.fase === 'equipo') {
-    ayuda = `Puedes intercambiar cartas antes del partido`;
+    ayuda = S.cap_elegido
+      ? `<span>Pulsa un hueco vacío para abrir 5 cartas o arrastra para intercambiar.</span>`
+      : `<span>Elige primero a tu capitán.</span>`;
+  } else if (S.fase === 'mister') {
+    ayuda = `<span>Puedes reordenar la plantilla y elegir entrenador.</span><button type="button" class="btn btn-sm btn-gold" onclick="ocultarMgr=false;pintar()">Ver técnicos</button>`;
+  } else if (S.fase === 'torneo') {
+    ayuda = `<span>Ajusta tu once titular antes del partido.</span>`;
   } else if (S.fase === 'partido') {
-    const ch = S.p ? `${S.p.cambios}/${S.p.max_cambios}` : '0/5';
-    ayuda = `Cambios usados: <strong>${ch}</strong> · Arrastra titular ↔ suplente`;
+    const rest = Math.max(0, (S.max_cambios || 5) - (S.cambios || 0));
+    ayuda = `<span>Te quedan <strong>${rest}</strong> cambio${rest === 1 ? '' : 's'}. Arrastra titular ↔ suplente.</span>`;
   }
 
   return `<div class="panel-box">
-    <div class="stats-trio">
-      <div class="stat-tile"><span>Media</span><b>${S.media || 0}</b></div>
-      <div class="stat-tile chem-tile"><span>Química</span><b>${chem}</b></div>
-      <div class="stat-tile"><span>Plantilla</span><b>${llenos}/23</b></div>
+    <div class="summary-grid">
+      <div class="stat-tile gold"><b>${S.media || 0}</b><span>Media</span></div>
+      <div class="stat-tile green"><b>${chem}</b><span>Química</span></div>
+      <div class="stat-tile"><b>${llenos}/23</b><span>Plantilla</span></div>
     </div>
-    <div class="chem-track"><div class="chem-fill" style="width:${Math.min(100, chem)}%"></div></div>
-    <div class="helper-line">${ayuda}</div>
+    ${llenos > 0 ? `<div class="line-ratings">
+      <div class="line-pill"><span>DEF</span><b>${def}</b></div>
+      <div class="line-pill"><span>MED</span><b>${med}</b></div>
+      <div class="line-pill"><span>ATQ</span><b>${atq}</b></div>
+    </div>` : ''}
+    ${ayuda ? `<div class="help-strip">${ayuda}</div>` : ''}
+    <div class="progress-bar"><span style="width:${chemBarPct(chem)}%"></span></div>
   </div>`;
 }
 
-function logItemsHtml(items) {
-  if (!items || !items.length) return `<div class="log-item">El partido está a punto de comenzar…</div>`;
-  return items.slice().reverse().map(ev => `<div class="log-item ${esc(ev.tipo || '')}">${esc(ev.txt)}</div>`).join('');
-}
-
-function statsBarsHtml(p) {
-  const posYo = Math.max(0, Math.min(100, p.pos_yo ?? 50));
-  const posRiv = 100 - posYo;
-  const t0 = p.tiros?.[0] ?? 0, t1 = p.tiros?.[1] ?? 0;
-  const p0 = p.puerta?.[0] ?? 0, p1 = p.puerta?.[1] ?? 0;
-  const a0 = p.amarillas?.[0] ?? 0, a1 = p.amarillas?.[1] ?? 0;
-  const r0 = p.rojas?.[0] ?? 0, r1 = p.rojas?.[1] ?? 0;
-  const tPct = (t0 + t1) ? (t0 / (t0 + t1) * 100) : 50;
-  const pPct = (p0 + p1) ? (p0 / (p0 + p1) * 100) : 50;
-  const c0 = a0 + r0 * 2, c1 = a1 + r1 * 2;
-  const cPct = (c0 + c1) ? (c0 / (c0 + c1) * 100) : 50;
-
-  return `<div class="match-stats">
-    <div class="ms-row"><b>${posYo}%</b><div><span>Posesión</span><div class="ms-bar"><i style="width:${posYo}%"></i></div></div><b>${posRiv}%</b></div>
-    <div class="ms-row"><b>${t0}</b><div><span>Tiros</span><div class="ms-bar"><i style="width:${tPct}%"></i></div></div><b>${t1}</b></div>
-    <div class="ms-row"><b>${p0}</b><div><span>A puerta</span><div class="ms-bar"><i style="width:${pPct}%"></i></div></div><b>${p1}</b></div>
-    <div class="ms-row"><b>${a0}/${r0}</b><div><span>Tarjetas (Am./R.)</span><div class="ms-bar"><i style="width:${cPct}%"></i></div></div><b>${a1}/${r1}</b></div>
-  </div>`;
-}
-
-function panelPartidoHtml() {
-  const p = S.p;
-  const riv = S.t.vivos[1];
-  const rondaTxt = RONDAS[S.t.ronda] || 'Partido';
-  return `<div class="panel-box" id="matchBox">
-    <div class="scoreboard">
-      <div class="sb-round">${esc(rondaTxt)}</div>
-      <div class="sb-main">
-        <div class="sb-team yo">TU EQUIPO</div>
-        <div class="sb-score" id="sbScore">${p.g[0]} - ${p.g[1]}</div>
-        <div class="sb-team riv">${esc(riv.n)}</div>
-      </div>
-      <span class="sb-min ${vivo ? '' : 'paused'}" id="sbMin">${p.min}' · ${vivo ? 'EN VIVO' : 'EN PAUSA'}</span>
-    </div>
-
-    <div class="controls-row">
-      <button class="btn btn-sm btn-tac ${tac === 'def' ? 'on' : ''}" onclick="setTac('def')">Defensivo</button>
-      <button class="btn btn-sm btn-tac ${tac === 'int' ? 'on' : ''}" onclick="setTac('int')">Intermedio</button>
-      <button class="btn btn-sm btn-tac ${tac === 'ofe' ? 'on' : ''}" onclick="setTac('ofe')">Ofensivo</button>
-    </div>
-
-    <div class="speed-row">
-      <button class="btn btn-sm ${vivo ? '' : 'btn-gold'}" id="btnPlayPause" style="flex:1.25;padding:7px 10px;font-size:12px" onclick="togglePlay()">${vivo ? '⏸ Pausar' : '▶ Reanudar'}</button>
-      <button class="btn btn-sm btn-speed ${vel === 1000 ? 'on' : ''}" onclick="setVel(1000)">Lento</button>
-      <button class="btn btn-sm btn-speed ${vel === 420 ? 'on' : ''}" onclick="setVel(420)">Normal</button>
-      <button class="btn btn-sm btn-speed ${vel === 110 ? 'on' : ''}" onclick="setVel(110)">Rápido</button>
-    </div>
-  </div>
-
-  <div class="panel-box">
-    <div class="panel-title">Estadísticas</div>
-    <div id="matchStats">${statsBarsHtml(p)}</div>
-  </div>
-
-  <div class="panel-box">
-    <div class="panel-title">Minuto a minuto</div>
-    <div class="log-feed" id="logFeed">${logItemsHtml(p.log)}</div>
-  </div>`;
-}
-
-function panelTorneoAccionHtml() {
-  let lastHtml = '';
-  if (S.ultimo_partido) {
-    const up = S.ultimo_partido;
-    const penTxt = up.pen && up.pen_score ? ` (pen. ${up.pen_score[0]}-${up.pen_score[1]})` : '';
-    lastHtml = `<div class="last-match">
-      <div class="res-line ${up.gano ? 'win' : 'loss'}">${up.gano ? 'Victoria' : 'Derrota'} ${up.g[0]}-${up.g[1]}${esc(penTxt)}</div>
-      <small>vs ${esc(up.rival)} · Posesión ${up.pos_yo}% · Tiros ${up.tiros[0]}-${up.tiros[1]}</small>
-    </div>`;
-  }
-
-  if (S.fase === 'equipo') {
-    const riv = S.t.vivos[1];
-    const rondaTxt = RONDAS[S.t.ronda] || 'Eliminatoria';
-    return `<div class="panel-box" style="display:flex;flex-direction:column;gap:10px">
-      <div class="panel-title">${esc(rondaTxt)} <small>Siguiente rival</small></div>
-      <div style="font:700 20px/1.1 var(--font-card)">TU EQUIPO <span style="color:var(--txt-dim)">vs</span> <span style="color:var(--gold-hi)">${esc(riv.n)}</span></div>
-      <button class="btn-play" onclick="empezarPartido()">Jugar partido</button>
-      ${lastHtml}
-    </div>`;
-  }
-
-  if (S.fase === 'fin') {
-    return lastHtml ? `<div class="panel-box"><div class="panel-title">Último partido</div>${lastHtml}</div>` : '';
-  }
-
-  return '';
-}
-
-function cuadroHtml() {
-  if (!S.t) return '';
-  const cols = S.t.hist.map((r, i) => {
-    const chips = r.map(([a, b, g, w, pen, pSc]) => {
-      const esMio = a === 'TU EQUIPO' || b === 'TU EQUIPO';
-      const penTxt = pen && pSc ? ` (${pSc[0]}-${pSc[1]}p)` : (pen ? ' (p)' : '');
-      return `<div class="match-chip ${esMio ? 'mine' : ''}">
-        <span>${w === 0 ? '<b>' + esc(a) + '</b>' : esc(a)} – ${w === 1 ? '<b>' + esc(b) + '</b>' : esc(b)}</span>
-        <span>${g[0]}-${g[1]}${esc(penTxt)}</span>
-      </div>`;
-    }).join('');
-    return `<div class="cuadro-col"><h4>${esc(RONDAS[i] || 'Ronda')}</h4>${chips}</div>`;
-  });
-
-  if (!S.t.fin && S.t.vivos.length >= 2) {
-    const chips = [];
-    for (let i = 0; i < S.t.vivos.length; i += 2) {
-      const a = S.t.vivos[i].n;
-      const b = S.t.vivos[i + 1].n;
-      chips.push(`<div class="match-chip ${i === 0 ? 'mine' : ''}"><span>${esc(a)} – ${esc(b)}</span><span>Pend.</span></div>`);
-    }
-    cols.push(`<div class="cuadro-col"><h4>${esc(RONDAS[S.t.ronda] || 'Ronda')}</h4>${chips.join('')}</div>`);
-  }
-
-  return `<div class="panel-box cuadro-wrap">
-    <div class="panel-title">Cuadro del torneo <small>5 rondas eliminatorias</small></div>
-    <div class="cuadro">${cols.join('')}</div>
-  </div>`;
-}
-
-/* ---------- Overlay de elección (5 cartas o 5 entrenadores) ---------- */
+/* ---------- Overlay de elección (5 cartas / 5 técnicos) ---------- */
 function pintarPicker() {
   const pk = $('picker');
-  const mostrarCartas = S.fase === 'draft' && S.op && S.op.length > 0;
-  const mostrarMgr = S.fase === 'mister' && S.op && S.op.length > 0 && !ocultarMgr;
+  if (!pk) return;
+  const mostrarCartas = S.fase === 'draft' && (S.op || []).length > 0 && !ocultarPicker;
+  const mostrarMgr = S.fase === 'mister' && (S.op || []).length > 0 && !ocultarMgr;
 
   if (!mostrarCartas && !mostrarMgr) {
     pk.hidden = true;
@@ -536,19 +702,22 @@ function pintarPicker() {
 
   if (mostrarMgr) {
     const cards = S.op.map((m, i) => `<button type="button" class="mgr-opt" onclick="elegirOpcion(${i})">
-      <div class="flag-big">${bandera(m.nat)}</div>
+      <div class="mgr-avatar">👔</div>
       <b>${esc(m.n)}</b>
-      <small>${esc(m.liga)}</small>
+      <div class="mgr-meta">${bandera(m.nat)}<span>${esc(m.nat || '')}</span></div>
+      <span class="mgr-league">${esc(m.liga || '')}</span>
+      <span class="mgr-bonus">+1 química país / liga</span>
     </button>`).join('');
-    pk.innerHTML = `<div class="picker-panel">
+
+    pk.innerHTML = `<div class="picker-box">
       <div class="picker-head">
         <div>
-          <h2>Elige entrenador</h2>
-          <p>Suma +1 de química a cada titular con su misma nacionalidad o liga</p>
+          <h2>Elige tu entrenador</h2>
+          <p>Suma química a los titulares que compartan su nacionalidad o liga.</p>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" onclick="ocultarMgr=true;pintar()">Ver plantilla</button>
       </div>
-      <div class="mgr-pick-row">${cards}</div>
+      <div class="picker-grid">${cards}</div>
     </div>`;
     pk.hidden = false;
     return;
@@ -556,15 +725,14 @@ function pintarPicker() {
 
   const esCap = !S.cap_elegido;
   const slot = S.op_hueco;
+  const reqTxt = S.op_pos || (slot !== null && slot < 11 ? (S.pos?.[slot]?.[0] || '') : (S.bench_req?.[slot] || 'Reserva'));
+  const titulo = esCap ? 'Elige tu capitán' : (slot < 11 ? `Elige ${reqTxt}` : (slot < 18 ? `Elige suplente · ${reqTxt}` : 'Elige reserva'));
   const subTxt = esCap
-    ? 'Se colocará automáticamente en su mejor posición y será tu capitán'
-    : (slot < 11
-      ? `Posición: ${S.pos?.[slot]?.[0] || ''} · Puedes volver al campo sin perder estas opciones`
-      : (slot < 18 ? `Suplente (${S.bench_req?.[slot] || ''})` : 'Reserva'));
-  const titulo = esCap ? 'Elige tu capitán' : (slot < 11 ? `Elige ${S.pos?.[slot]?.[0] || 'titular'}` : (slot < 18 ? `Elige suplente · ${S.bench_req?.[slot] || ''}` : 'Elige reserva'));
+    ? 'Será el capitán de tu equipo y ocupará su hueco titular en el campo.'
+    : 'Puedes volver al campo para mirar tus enlaces sin perder estas 5 cartas.';
 
-  const cards = S.op.map((p, i) => carta(p, { pickIdx: i, grande: true })).join('');
-  pk.innerHTML = `<div class="picker-panel">
+  const cards = S.op.map((p, i) => cartaGrandeOpcion(p, i)).join('');
+  pk.innerHTML = `<div class="picker-box">
     <div class="picker-head">
       <div>
         <h2>${esc(titulo)}</h2>
@@ -572,22 +740,385 @@ function pintarPicker() {
       </div>
       ${esCap ? '' : `<button type="button" class="btn btn-ghost btn-sm" onclick="cerrarHueco()">← Volver al campo</button>`}
     </div>
-    <div class="pick-row">${cards}</div>
+    <div class="picker-grid">${cards}</div>
   </div>`;
   pk.hidden = false;
 }
 
-/* ---------- Motor en Vivo ---------- */
-function empezarPartido() {
+/* ---------- TORNEO: Previa y Cuadro eliminatorio ---------- */
+function penPanelHtml(up) {
+  const pd = up && up.pen_data;
+  if (!pd) return '';
+  const dots = arr => (arr || []).map(x => `<span class="pen-dot ${x.ok ? 'ok' : 'ko'}" title="${esc(x.jug || '')}">${x.ok ? '✓' : '✕'}</span>`).join('');
+  return `<div class="pen-panel">
+    <div class="panel-title" style="font-size:15px;margin-bottom:8px">Tanda de penaltis <small>${esc(pd.g[0])} - ${esc(pd.g[1])}</small></div>
+    <div class="pen-row"><span class="pen-row-name" style="color:var(--yo-hi)">TU EQUIPO</span><div class="pen-dots">${dots(pd.yo)}</div></div>
+    <div class="pen-row"><span class="pen-row-name" style="color:var(--riv-hi)">${esc(up.rival?.n || 'Rival')}</span><div class="pen-dots">${dots(pd.riv)}</div></div>
+  </div>`;
+}
+
+function lastMatchStripHtml() {
+  const up = S.ultimo_partido;
+  if (!up) return '';
+  const penTxt = up.pen ? ` (pen. ${up.pen})` : '';
+  const posYo = up.stats?.pos?.[0] ?? 50;
+  const tYo = up.stats?.tiros?.[0] ?? 0;
+  const tRv = up.stats?.tiros?.[1] ?? 0;
+  return `<div class="last-match-strip ${up.gano ? 'win' : 'loss'}">
+    <div>
+      <strong style="color:${up.gano ? 'var(--yo-hi)' : 'var(--riv-hi)'}">${up.gano ? 'VICTORIA' : 'DERROTA'} · ${esc(up.ronda || '')}</strong>
+      <span style="margin-left:8px;font-family:var(--font-card);font-size:19px;font-weight:800;color:#fff">${up.g[0]} - ${up.g[1]}${esc(penTxt)}</span>
+      <span style="margin-left:8px;color:var(--txt-dim);font-size:12.5px">vs ${esc(up.rival?.n || 'Rival')} · Pos ${posYo}% · Tiros ${tYo}-${tRv}</span>
+    </div>
+    <button type="button" class="btn btn-sm" onclick="abrirResumenUltimo()">Ver detalles</button>
+  </div>`;
+}
+
+function previaHtml() {
+  const riv = S.rival;
+  if (!riv) return '';
+  const rIdx = S.t?.ronda || 0;
+  const rondaTxt = nombreRonda(rIdx);
+  const eq = S.mi_eq || {};
+  const yoAtq = Math.round(eq.atq ?? eq.f_atq ?? S.media ?? 0);
+  const yoMed = Math.round(eq.med ?? S.media ?? 0);
+  const yoDef = Math.round(eq.def ?? eq.f_def ?? S.media ?? 0);
+  const rvAtq = Math.round(riv.atq ?? riv.r ?? 80);
+  const rvMed = Math.round(riv.med ?? riv.r ?? 80);
+  const rvDef = Math.round(riv.def ?? riv.r ?? 80);
+  const pv = parsePrevia(S.previa);
+  const estrellas = (riv.estrellas || []).slice(0, 3);
+  const esSorpresa = Boolean(riv.sorpresa || (riv.r && S.media && riv.r >= S.media + 4 && rIdx <= 1));
+
+  const probHtml = pv ? `<div class="prob-card">
+    <div class="prob-labels">
+      <span class="yo">Victoria ${pv.win}%</span>
+      <span class="draw">Empate ${pv.draw}%</span>
+      <span class="riv">Derrota ${pv.lose}%</span>
+    </div>
+    <div class="prob-bar">
+      <div class="prob-seg yo" style="width:${pv.win}%"></div>
+      <div class="prob-seg draw" style="width:${pv.draw}%"></div>
+      <div class="prob-seg riv" style="width:${pv.lose}%"></div>
+    </div>
+    <div class="prob-meta">
+      <span>Probabilidad de pase (incl. penaltis): <b>${pv.pase}%</b></span>
+      ${pv.xgYo !== null && pv.xgRv !== null ? `<span>xG esperado: <b>${pv.xgYo}</b> – <b>${pv.xgRv}</b></span>` : ''}
+    </div>
+  </div>` : '';
+
+  return `${lastMatchStripHtml()}
+  <section class="preview-card">
+    <div class="preview-top">
+      <span class="round-pill">${esc(rondaTxt)}</span>
+      ${esSorpresa ? `<span class="surprise-pill">Rival exigente</span>` : ''}
+    </div>
+
+    <div class="preview-duel">
+      <div class="duel-side yo">
+        ${escudoSvg('TU EQUIPO', '#059669', '#fde073', 56)}
+        <div class="duel-name">TU EQUIPO</div>
+        <div class="duel-sub">${esc(S.f)} · Química ${S.quimica || 0}</div>
+        <div class="duel-ovr"><span>Media</span><b>${S.media || 0}</b></div>
+        <div class="duel-lines">
+          <span>DEF<b>${yoDef}</b></span>
+          <span>MED<b>${yoMed}</b></span>
+          <span>ATQ<b>${yoAtq}</b></span>
+        </div>
+        ${S.mgr ? `<div class="duel-stars">Técnico: <b>${esc(S.mgr.n)}</b></div>` : ''}
+      </div>
+
+      <div class="duel-vs">VS</div>
+
+      <div class="duel-side riv">
+        ${escudoSvg(riv.n, riv.c1 || riv.color, riv.c2, 56)}
+        <div class="duel-name">${esc(riv.n)}</div>
+        <div class="duel-sub">${riv.nat || riv.pais ? `${bandera(riv.nat || riv.pais, 'sm')} ` : ''}${esc(riv.liga || 'Club invitado')}</div>
+        <div class="duel-ovr"><span>Valoración</span><b>${Number(riv.r || 80)}</b></div>
+        <div class="duel-lines">
+          <span>DEF<b>${rvDef}</b></span>
+          <span>MED<b>${rvMed}</b></span>
+          <span>ATQ<b>${rvAtq}</b></span>
+        </div>
+        ${estrellas.length ? `<div class="duel-stars">Estrellas: <b>${estrellas.map(esc).join(', ')}</b></div>` : ''}
+      </div>
+    </div>
+
+    ${probHtml}
+
+    <div class="preview-actions">
+      <div class="tac-group">
+        <span style="font-size:12px;color:var(--txt-dim);margin-right:4px">Táctica inicial:</span>
+        <button type="button" class="btn btn-sm btn-tac ${tac === 'def' ? 'on' : ''}" onclick="setTac('def')">Defensivo</button>
+        <button type="button" class="btn btn-sm btn-tac ${tac === 'int' ? 'on' : ''}" onclick="setTac('int')">Intermedio</button>
+        <button type="button" class="btn btn-sm btn-tac ${tac === 'ofe' ? 'on' : ''}" onclick="setTac('ofe')">Ofensivo</button>
+      </div>
+      <button type="button" class="btn btn-play btn-lg" onclick="empezarPartido()">Jugar partido</button>
+    </div>
+  </section>`;
+}
+
+function teamRowBracket(team, score, isWin, isLose) {
+  if (!team) {
+    return `<div class="b-team"><div class="b-team-info"><span class="b-team-name" style="color:var(--txt-mute)">Por definir</span></div><span class="b-score"></span></div>`;
+  }
+  const esYo = Boolean(team.user);
+  const cls = ['b-team', esYo ? 'user-team' : '', isWin ? 'win' : '', isLose ? 'lose' : ''].filter(Boolean).join(' ');
+  const crest = esYo
+    ? escudoSvg('TU', '#059669', '#fde073', 18)
+    : escudoSvg(team.n, team.c1 || team.color, team.c2, 18);
+  const scTxt = (score === null || score === undefined) ? '' : String(score);
+  return `<div class="${cls}">
+    <div class="b-team-info">
+      ${crest}
+      <span class="b-team-name" title="${esc(team.n)}">${esc(team.n)}</span>
+      ${!esYo && team.r ? `<span class="b-team-ovr">${Number(team.r)}</span>` : ''}
+    </div>
+    <span class="b-score">${esc(scTxt)}</span>
+  </div>`;
+}
+
+function cuadroHtml() {
+  const t = S.t;
+  if (!t || !Array.isArray(t.rondas)) return '';
+
+  const cols = t.rondas.map((rondaMatches, rIdx) => {
+    const isCur = !t.fin && rIdx === Number(t.ronda || 0);
+    const matchesHtml = (rondaMatches || []).map(m => {
+      const esMio = Boolean(m?.a?.user || m?.b?.user);
+      const played = m && (m.win === 'a' || m.win === 'b');
+      const mCls = ['b-match', esMio ? 'mine' : '', played ? 'played' : ''].filter(Boolean).join(' ');
+      return `<div class="${mCls}">
+        ${teamRowBracket(m?.a, played ? m.ga : null, m?.win === 'a', m?.win === 'b')}
+        ${teamRowBracket(m?.b, played ? m.gb : null, m?.win === 'b', m?.win === 'a')}
+        ${m?.pen ? `<div class="b-pen">Pen. ${esc(m.pen)}</div>` : ''}
+      </div>`;
+    }).join('');
+
+    return `<div class="b-col">
+      <div class="b-col-head ${isCur ? 'current' : ''}">${esc(nombreRonda(rIdx))}</div>
+      <div class="b-matches">${matchesHtml}</div>
+    </div>`;
+  }).join('');
+
+  let champNombre = 'Por decidir';
+  let champSub = '5 eliminatorias';
+  const lastRonda = t.rondas[t.rondas.length - 1];
+  const finalMatch = Array.isArray(lastRonda) ? lastRonda[0] : null;
+  if (t.campeon) {
+    champNombre = 'TU EQUIPO';
+    champSub = '¡Campeón del torneo!';
+  } else if (t.fin && finalMatch && (finalMatch.win === 'a' || finalMatch.win === 'b')) {
+    const ganador = finalMatch.win === 'a' ? finalMatch.a : finalMatch.b;
+    champNombre = ganador?.n || 'Campeón';
+    champSub = 'Ganador final';
+  }
+
+  return `<section class="bracket-shell">
+    <div class="bracket-legend">
+      <div class="panel-title" style="margin:0">Cuadro del torneo <small>32 equipos · 5 rondas</small></div>
+      <span style="font-size:12px;color:var(--txt-dim)">Desliza horizontalmente si tu pantalla es estrecha</span>
+    </div>
+    <div class="bracket-grid">
+      ${cols}
+      <div class="b-col">
+        <div class="b-col-head ${t.fin ? 'current' : ''}">Campeón</div>
+        <div class="b-matches">
+          <div class="b-champ-box">
+            <div class="b-trophy">🏆</div>
+            <b>${esc(champNombre)}</b>
+            <span>${esc(champSub)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>`;
+}
+
+/* ---------- PARTIDO: Match Center ---------- */
+function iconoEvento(tipo) {
+  switch (tipo) {
+    case 'gol': return '⚽';
+    case 'tiro_puerta': return '🎯';
+    case 'parada': return '🧤';
+    case 'tiro_fuera': return '•';
+    case 'amarilla': return '🟨';
+    case 'roja': return '🟥';
+    case 'lesion': return '✚';
+    case 'cambio': return '⇄';
+    case 'descanso': return '⏸';
+    case 'penaltis': return '🎯';
+    default: return '•';
+  }
+}
+
+function textoGoleadores(arr) {
+  if (!arr || !arr.length) return '';
+  return arr.map(g => `${esc(g.jug)} ${Number(g.min)}'`).join(' · ');
+}
+
+function timelineHtml(ev, minActual) {
+  const pct = clamp((Number(minActual || 0) / 90) * 100, 0, 100);
+  const importantes = new Set(['gol', 'amarilla', 'roja', 'lesion', 'cambio', 'tiro_puerta', 'parada']);
+  const pins = (ev || []).filter(e => (e.eq === 'yo' || e.eq === 'riv') && importantes.has(e.tipo)).map(e => {
+    const left = clamp((Number(e.min || 0) / 90) * 100, 1, 99);
+    const esDot = e.tipo === 'tiro_puerta' || e.tipo === 'parada';
+    const cls = ['tl-pin', e.eq, esDot ? 'dot' : e.tipo].join(' ');
+    const txt = esDot ? '' : (e.tipo === 'gol' ? '⚽' : (e.tipo === 'lesion' ? '+' : (e.tipo === 'cambio' ? '⇄' : '')));
+    return `<span class="${cls}" style="left:${left}%" title="${Number(e.min)}' · ${esc(e.txt)}">${txt}</span>`;
+  }).join('');
+
+  return `<div class="tl-track">
+    <div class="tl-fill" style="width:${pct}%"></div>
+    <div class="tl-half"></div>
+    <div class="tl-cursor" style="left:${pct}%"></div>
+    ${pins}
+  </div>
+  <div class="tl-ticks"><span>0'</span><span>15'</span><span>30'</span><span>45' DESC.</span><span>60'</span><span>75'</span><span>90'</span></div>`;
+}
+
+function statsBarsHtml(stats) {
+  const st = stats || {};
+  const filas = [
+    ['Posesión', st.pos || [50, 50], true, false],
+    ['xG', st.xg || [0, 0], false, true],
+    ['Tiros totales', st.tiros || [0, 0], false, false],
+    ['A puerta', st.puerta || [0, 0], false, false],
+    ['Córners', st.corners || [0, 0], false, false],
+    ['Paradas', st.paradas || [0, 0], false, false],
+    ['Faltas', st.faltas || [0, 0], false, false],
+    ['Amarillas', st.am || [0, 0], false, false],
+    ['Rojas', st.rojas || [0, 0], false, false],
+  ];
+
+  return filas.map(([lbl, vals, esPct, esDec]) => {
+    const a = Number(vals[0] || 0);
+    const b = Number(vals[1] || 0);
+    const sum = a + b;
+    const pA = esPct ? clamp(a, 0, 100) : (sum > 0 ? Math.round((a / sum) * 100) : 50);
+    const pB = esPct ? clamp(b, 0, 100) : (sum > 0 ? 100 - pA : 50);
+    const fmtA = esPct ? `${a}%` : (esDec ? a.toFixed(2) : String(a));
+    const fmtB = esPct ? `${b}%` : (esDec ? b.toFixed(2) : String(b));
+    return `<div class="stat-row">
+      <div class="stat-row-top">
+        <span class="val-yo">${fmtA}</span>
+        <span class="val-lbl">${lbl}</span>
+        <span class="val-riv">${fmtB}</span>
+      </div>
+      <div class="stat-dual-bar">
+        <div class="bar-half left"><span style="width:${sum > 0 || esPct ? pA : 0}%"></span></div>
+        <div class="bar-half right"><span style="width:${sum > 0 || esPct ? pB : 0}%"></span></div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function feedColItems(ev, eq) {
+  const items = (ev || []).filter(e => e.eq === eq);
+  if (!items.length) return `<div class="feed-empty">Sin acciones registradas todavía.</div>`;
+  return items.slice().reverse().map(e => `<div class="ev-item ${eq} ${esc(e.tipo || '')}">
+    <span class="ev-min">${Number(e.min)}'</span>
+    <span class="ev-ico">${iconoEvento(e.tipo)}</span>
+    <span>${esc(e.txt)}</span>
+  </div>`).join('');
+}
+
+function matchCenterHtml() {
+  const p = S.p;
+  const riv = S.rival || { n: 'Rival' };
+  const rondaTxt = nombreRonda(S.t?.ronda || 0);
+  const golesYo = textoGoleadores(p.goleadores?.yo);
+  const golesRv = textoGoleadores(p.goleadores?.riv);
+
+  return `<section class="mc-shell">
+    <div class="mc-scoreboard">
+      <div class="mc-sb-head">
+        <span class="round-pill">${esc(rondaTxt)}</span>
+      </div>
+      <div class="mc-sb-main">
+        <div class="mc-team yo">
+          <div>
+            <div class="mc-team-name">TU EQUIPO</div>
+            <div class="mc-scorers" id="mcScorersYo">${golesYo}</div>
+          </div>
+          ${escudoSvg('TU EQUIPO', '#059669', '#fde073', 48)}
+        </div>
+
+        <div class="mc-center">
+          <div class="mc-score" id="mcScore">${p.g[0]} - ${p.g[1]}</div>
+          <span class="mc-min ${vivo ? '' : 'paused'}" id="mcMin"><span class="mc-live-dot"></span>${p.min}' · ${vivo ? 'EN VIVO' : 'EN PAUSA'}</span>
+        </div>
+
+        <div class="mc-team riv">
+          ${escudoSvg(riv.n, riv.c1 || riv.color, riv.c2, 48)}
+          <div>
+            <div class="mc-team-name">${esc(riv.n)}</div>
+            <div class="mc-scorers" id="mcScorersRiv">${golesRv}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="mc-controls">
+        <div class="ctrl-cluster">
+          <button type="button" class="btn btn-sm ${vivo ? 'btn-gold' : 'btn-play'}" id="btnPlayPause" onclick="togglePlay()">${vivo ? '⏸ Pausar' : '▶ Reanudar'}</button>
+          <button type="button" class="btn btn-sm btn-speed ${vel === 1000 ? 'on' : ''}" onclick="setVel(1000)">Lento</button>
+          <button type="button" class="btn btn-sm btn-speed ${vel === 420 ? 'on' : ''}" onclick="setVel(420)">Normal</button>
+          <button type="button" class="btn btn-sm btn-speed ${vel === 110 ? 'on' : ''}" onclick="setVel(110)">Rápido</button>
+        </div>
+        <div class="ctrl-cluster">
+          <span style="font-size:12px;color:var(--txt-dim);margin-right:2px">Táctica:</span>
+          <button type="button" class="btn btn-sm btn-tac ${tac === 'def' ? 'on' : ''}" onclick="setTac('def')">Defensivo</button>
+          <button type="button" class="btn btn-sm btn-tac ${tac === 'int' ? 'on' : ''}" onclick="setTac('int')">Intermedio</button>
+          <button type="button" class="btn btn-sm btn-tac ${tac === 'ofe' ? 'on' : ''}" onclick="setTac('ofe')">Ofensivo</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="mc-timeline-card">
+      <div class="tl-head">
+        <div class="panel-title" style="margin:0;font-size:16px">Línea de tiempo <small>Arriba: Tu equipo · Abajo: Rival</small></div>
+        <div class="tl-legend">
+          <span><i style="background:var(--yo)"></i>Gol</span>
+          <span><i style="background:#facc15;border-radius:2px"></i>Amarilla</span>
+          <span><i style="background:#ef4444;border-radius:2px"></i>Roja</span>
+          <span><i style="background:#38bdf8"></i>Cambio</span>
+          <span><i style="background:#fff;border:1.5px solid #dc2626"></i>Lesión</span>
+        </div>
+      </div>
+      <div class="tl-wrap" id="tlWrap">${timelineHtml(p.ev, p.min)}</div>
+    </div>
+
+    <div class="mc-body">
+      <div class="panel-box">
+        <div class="panel-title">Estadísticas</div>
+        <div id="matchStats">${statsBarsHtml(p.stats)}</div>
+      </div>
+
+      <div class="mc-feeds">
+        <div class="feed-col yo">
+          <div class="feed-col-head"><span>Tu equipo</span></div>
+          <div class="feed-list" id="feedYo">${feedColItems(p.ev, 'yo')}</div>
+        </div>
+        <div class="feed-col riv">
+          <div class="feed-col-head"><span>${esc(riv.n)}</span></div>
+          <div class="feed-list" id="feedRiv">${feedColItems(p.ev, 'riv')}</div>
+        </div>
+      </div>
+    </div>
+  </section>`;
+}
+
+/* ---------- Motor de simulación en vivo ---------- */
+async function empezarPartido() {
   pararReloj();
   sel = null;
-  ir('jugar').then(() => {
-    if (S.fase === 'partido') {
-      vivo = true;
-      pintar();
-      programarTick();
-    }
-  });
+  partidoTab = 'mc';
+  const ok = await ir('jugar');
+  if (ok && S.fase === 'partido') {
+    vivo = true;
+    pintar();
+    programarTick();
+  }
 }
 
 function togglePlay() {
@@ -601,26 +1132,36 @@ function togglePlay() {
   actualizarControlesPartido();
 }
 
-function setTac(t) {
+async function setTac(t) {
   tac = t;
-  document.querySelectorAll('.btn-tac').forEach(b => {
-    b.classList.toggle('on', b.getAttribute('onclick')?.includes(`'${t}'`));
+  document.querySelectorAll('.btn-tac').forEach(btn => {
+    const label = btn.textContent.toLowerCase();
+    const match = (t === 'def' && label.startsWith('def'))
+      || (t === 'int' && label.startsWith('int'))
+      || (t === 'ofe' && label.startsWith('ofe'));
+    btn.classList.toggle('on', match);
   });
+  if (S.fase === 'torneo') {
+    await ir('tactica', { tac: t });
+  }
 }
 
 function setVel(ms) {
   vel = ms;
-  document.querySelectorAll('.btn-speed').forEach(b => {
-    b.classList.toggle('on', b.getAttribute('onclick')?.includes(`(${ms})`));
+  document.querySelectorAll('.btn-speed').forEach(btn => {
+    const label = btn.textContent.toLowerCase();
+    const match = (ms === 1000 && label.startsWith('lento'))
+      || (ms === 420 && label.startsWith('normal'))
+      || (ms === 110 && label.startsWith('ráp'));
+    btn.classList.toggle('on', match);
   });
-  if (vivo) {
+  if (vivo && S.fase === 'partido') {
     clearTimeout(timer);
     programarTick();
   }
 }
 
 function programarTick() {
-  clearTimeout(timer);
   if (!vivo || S.fase !== 'partido') return;
   timer = setTimeout(hacerTick, vel);
 }
@@ -629,14 +1170,19 @@ async function hacerTick() {
   if (!vivo || S.fase !== 'partido' || enCurso) return;
   enCurso = true;
   try {
-    const res = await api('minuto', { tac });
     const prevLes = (S.les || []).length;
     const prevExp = (S.exp || []).length;
+    const res = await api('minuto', { tac });
     S = res;
 
     if (res.acabado || S.fase !== 'partido') {
       pararReloj();
+      if (S.fase === 'torneo') torneoTab = 'previa';
       pintar();
+      if (S.ultimo_partido) {
+        const up = S.ultimo_partido;
+        toast(`${up.gano ? 'Victoria' : 'Derrota'} ${up.g[0]}-${up.g[1]}${up.pen ? ` (pen. ${up.pen})` : ''}`);
+      }
       if (S.fase === 'fin' && S.puede_nombrar && !modalNombreMostrado) {
         modalNombreMostrado = true;
         abrirModalNombre();
@@ -651,37 +1197,41 @@ async function hacerTick() {
 
     if (hayDescanso || hayLesion || hayRoja) {
       pararReloj();
+      if (hayLesion) partidoTab = 'campo';
       pintar();
-      const motivo = hayRoja ? 'Tarjeta roja: se pausa el partido'
-        : (hayLesion ? 'Lesión en el equipo: haz un cambio' : 'Descanso: haz cambios si quieres');
-      toast(motivo);
+      toast(hayRoja ? 'Tarjeta roja: partido en pausa'
+        : (hayLesion ? 'Lesión en tu equipo: haz un cambio' : 'Descanso: revisa táctica y cambios'));
       return;
     }
 
-    actualizarTickLigero();
-    if (((S.les || []).length !== prevLes) || ((S.exp || []).length !== prevExp)) {
+    if (partidoTab === 'mc') {
+      actualizarTickLigero();
+    } else if (((S.les || []).length !== prevLes) || ((S.exp || []).length !== prevExp)) {
       pintar();
-    } else if (vivo) {
-      programarTick();
+    } else {
+      const mb = $('mcLiveMinBadge');
+      if (mb && S.p) mb.textContent = `${S.p.min}'`;
     }
-  } catch {
+
+    if (vivo) programarTick();
+  } catch (err) {
     pararReloj();
     actualizarControlesPartido();
-    toast('Error al simular minuto', true);
+    toast(err?.message || 'Error al simular minuto', true);
   } finally {
     enCurso = false;
   }
 }
 
 function actualizarControlesPartido() {
-  const minEl = $('sbMin');
+  const minEl = $('mcMin');
   if (minEl && S.p) {
-    minEl.className = 'sb-min ' + (vivo ? '' : 'paused');
-    minEl.textContent = `${S.p.min}' · ${vivo ? 'EN VIVO' : 'EN PAUSA'}`;
+    minEl.className = 'mc-min ' + (vivo ? '' : 'paused');
+    minEl.innerHTML = `<span class="mc-live-dot"></span>${S.p.min}' · ${vivo ? 'EN VIVO' : 'EN PAUSA'}`;
   }
   const btn = $('btnPlayPause');
   if (btn) {
-    btn.className = 'btn btn-sm ' + (vivo ? '' : 'btn-gold');
+    btn.className = 'btn btn-sm ' + (vivo ? 'btn-gold' : 'btn-play');
     btn.textContent = vivo ? '⏸ Pausar' : '▶ Reanudar';
   }
 }
@@ -689,19 +1239,29 @@ function actualizarControlesPartido() {
 function actualizarTickLigero() {
   const p = S.p;
   if (!p) return;
-  const sc = $('sbScore');
+  const sc = $('mcScore');
   if (sc) sc.textContent = `${p.g[0]} - ${p.g[1]}`;
-  actualizarControlesPartido();
+  const sy = $('mcScorersYo');
+  if (sy) sy.innerHTML = textoGoleadores(p.goleadores?.yo);
+  const sr = $('mcScorersRiv');
+  if (sr) sr.innerHTML = textoGoleadores(p.goleadores?.riv);
+  const tl = $('tlWrap');
+  if (tl) tl.innerHTML = timelineHtml(p.ev, p.min);
   const st = $('matchStats');
-  if (st) st.innerHTML = statsBarsHtml(p);
-  const lf = $('logFeed');
-  if (lf) lf.innerHTML = logItemsHtml(p.log);
+  if (st) st.innerHTML = statsBarsHtml(p.stats);
+  const fy = $('feedYo');
+  if (fy) fy.innerHTML = feedColItems(p.ev, 'yo');
+  const fr = $('feedRiv');
+  if (fr) fr.innerHTML = feedColItems(p.ev, 'riv');
+  actualizarControlesPartido();
 }
 
-/* ---------- Modales (Nuevo Draft, Ranking, Guardar Nombre) ---------- */
+/* ---------- Modales ---------- */
 function cerrarModal() {
-  $('modal').hidden = true;
-  $('modal').innerHTML = '';
+  const m = $('modal');
+  if (!m) return;
+  m.hidden = true;
+  m.innerHTML = '';
 }
 
 function abrirNuevo() {
@@ -712,16 +1272,16 @@ function abrirNuevo() {
     </div>
     <form onsubmit="enviarNuevo(event)">
       <div class="field">
-        <label for="inpNombre">Nombre para el ranking (opcional)</label>
-        <input id="inpNombre" class="input" type="text" maxlength="20" placeholder="Puedes ponerlo también al terminar">
+        <label for="inpNombre">Tu nombre para el ranking (opcional)</label>
+        <input id="inpNombre" class="input" type="text" maxlength="20" placeholder="Ej. Pau" value="${esc(S.nombre || '')}">
       </div>
       <label class="check-row">
-        <input id="inpFem" type="checkbox" checked>
-        <span>Incluir fútbol femenino (Liga F, etc.)</span>
+        <input id="inpFem" type="checkbox" ${S.incluir_fem === false ? '' : 'checked'}>
+        <span>Incluir cartas de fútbol femenino</span>
       </label>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" onclick="cerrarModal()">Cancelar</button>
-        <button type="submit" class="btn btn-gold">Empezar draft</button>
+        <button type="submit" class="btn btn-gold">Elegir formación</button>
       </div>
     </form>
   </div>`;
@@ -732,7 +1292,7 @@ function abrirNuevo() {
 function enviarNuevo(ev) {
   ev.preventDefault();
   const nombre = ($('inpNombre')?.value || '').trim();
-  const incluir_fem = !!$('inpFem')?.checked;
+  const incluir_fem = Boolean($('inpFem')?.checked);
   ir('nuevo', { nombre, incluir_fem });
 }
 
@@ -742,7 +1302,7 @@ function abrirModalNombre() {
       <h2>Guardar en el ranking</h2>
       <button type="button" class="btn btn-ghost btn-sm" onclick="cerrarModal()">Omitir</button>
     </div>
-    <p style="color:var(--txt-dim);font-size:13px;margin-bottom:14px">
+    <p style="color:var(--txt-dim);font-size:13px;margin:0 0 14px">
       Has terminado con <strong style="color:var(--gold-hi)">${Number(S.puntos || 0)} puntos</strong>. Escribe el nombre que aparecerá en la tabla:
     </p>
     <form onsubmit="enviarNombre(event)">
@@ -771,10 +1331,42 @@ async function enviarNombre(ev) {
   }
 }
 
+function abrirResumenUltimo() {
+  const up = S.ultimo_partido;
+  if (!up) return;
+  const penTxt = up.pen ? ` (pen. ${up.pen})` : '';
+  $('modal').innerHTML = `<div class="modal-card">
+    <div class="modal-head">
+      <h2>${esc(up.ronda || 'Resumen')} · ${up.g[0]} - ${up.g[1]}${esc(penTxt)}</h2>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="cerrarModal()">Cerrar</button>
+    </div>
+    <p style="margin:0 0 14px;color:var(--txt-dim)">
+      <strong style="color:${up.gano ? 'var(--yo-hi)' : 'var(--riv-hi)'}">${up.gano ? 'Victoria' : 'Derrota'}</strong> frente a <strong style="color:#fff">${esc(up.rival?.n || 'Rival')}</strong>
+    </p>
+    <div class="mc-timeline-card" style="margin-bottom:14px">
+      <div class="tl-wrap">${timelineHtml(up.ev, 90)}</div>
+    </div>
+    <div class="mc-body">
+      <div class="panel-box">${statsBarsHtml(up.stats)}</div>
+      <div class="mc-feeds">
+        <div class="feed-col yo">
+          <div class="feed-col-head"><span>Tu equipo</span></div>
+          <div class="feed-list">${feedColItems(up.ev, 'yo')}</div>
+        </div>
+        <div class="feed-col riv">
+          <div class="feed-col-head"><span>${esc(up.rival?.n || 'Rival')}</span></div>
+          <div class="feed-list">${feedColItems(up.ev, 'riv')}</div>
+        </div>
+      </div>
+    </div>
+    ${penPanelHtml(up)}
+  </div>`;
+  $('modal').hidden = false;
+}
+
 async function ranking() {
   try {
     const r = await api('ranking');
-    if (r && r.error) { toast(r.error, true); return; }
     const rows = Array.isArray(r) ? r : [];
     const body = rows.length
       ? `<div class="rank-table-wrap"><table class="rank-table">
@@ -801,115 +1393,206 @@ async function ranking() {
       ${body}
     </div>`;
     $('modal').hidden = false;
-  } catch {
-    toast('No se pudo cargar el ranking', true);
+  } catch (err) {
+    toast(err?.message || 'No se pudo cargar el ranking', true);
   }
 }
 
-/* ---------- Render Principal ---------- */
-function modChip(lbl, v) {
-  const cls = v > 0 ? 'pos' : (v < 0 ? 'neg' : '');
-  return `<span class="mod-chip ${cls}">${lbl} ${v > 0 ? '+' : ''}${v}</span>`;
+/* ---------- Render principal ---------- */
+function pintarTopbarMarca() {
+  const marca = $('marca');
+  if (!marca) return;
+  if (!S.fase || S.fase === 'inicio') {
+    marca.innerHTML = '';
+    return;
+  }
+  const chemCls = claseChemTeam(S.quimica || 0);
+  const rondaPill = (S.fase === 'torneo' || S.fase === 'partido') && S.t
+    ? `<span class="marca-pill round"><b>${esc(nombreRonda(S.t.ronda || 0))}</b></span>`
+    : '';
+  marca.innerHTML = `
+    ${rondaPill}
+    <span class="marca-pill">Media <b>${S.media || 0}</b></span>
+    <span class="marca-pill chem ${chemCls}">Química <b>${S.quimica || 0}</b></span>
+  `;
 }
 
 function pintar() {
   const app = $('app');
-  const marca = $('marca');
+  if (!app) return;
+  pintarTopbarMarca();
 
   if (!S.fase || S.fase === 'inicio') {
-    marca.innerHTML = '';
     app.innerHTML = `<section class="hero">
       <div class="hero-tag">Base de datos real · 9.962 cartas</div>
       <h1>Arma tu once, clava la <span>química</span> y conquista el torneo</h1>
-      <p>Elige formación, selecciona 23 jugadores en el orden que quieras y supera 5 eliminatorias con tácticas, lesiones y penaltis.</p>
+      <p>Elige formación, selecciona tus 23 jugadores en el orden que prefieras y supera 5 eliminatorias con previa estadística, tácticas en vivo, lesiones y penaltis.</p>
       <div class="hero-actions">
-        <button type="button" class="btn btn-gold" style="padding:11px 22px;font-size:15px" onclick="abrirNuevo()">Empezar draft</button>
-        <button type="button" class="btn" style="padding:11px 18px;font-size:15px" onclick="ranking()">Ver ranking</button>
+        <button type="button" class="btn btn-gold btn-lg" onclick="abrirNuevo()">Empezar draft</button>
+        <button type="button" class="btn btn-lg" onclick="ranking()">Ver ranking</button>
       </div>
       <div class="hero-stats">
         <div><b>9</b>formaciones</div>
-        <div><b>155</b>iconos</div>
+        <div><b>154</b>iconos</div>
         <div><b>88</b>héroes</div>
+        <div><b>149</b>países</div>
       </div>
     </section>`;
     pintarPicker();
     return;
   }
 
-  marca.innerHTML = `
-    <span class="hud-pill">Media <strong>${S.media || 0}</strong></span>
-    <span class="hud-pill chem">Química <strong>${S.quimica || 0}</strong></span>
-  `;
-
   if (S.fase === 'formacion') {
-    const cards = (S.formaciones || []).map(f => {
-      const info = S.info?.[f] || { mod: [0,0,0], desc: '' };
-      const dots = (FORM_DOTS[f] || []).map(([x, y]) => `<span class="form-dot" style="left:${x}%;top:${y}%"></span>`).join('');
+    const nombresForm = Array.isArray(S.formaciones)
+      ? S.formaciones
+      : Object.keys(S.formaciones || FORM_DOTS);
+    const cards = nombresForm.map(f => {
+      const dots = (FORM_DOTS[f] || []).map(([x, y]) => `<span class="mini-dot" style="left:${x}%;top:${y}%"></span>`).join('');
       return `<button type="button" class="form-card" onclick="ir('formacion',{f:'${esc(f)}'})">
-        <h3>${esc(f)}</h3>
-        <div class="form-mini">${dots}</div>
-        <div class="form-mods">
-          ${modChip('ATQ', info.mod[0])}
-          ${modChip('MED', info.mod[1])}
-          ${modChip('DEF', info.mod[2])}
-        </div>
-        <p>${esc(info.desc)}</p>
+        <div class="form-card-title">${esc(f)}</div>
+        <div class="mini-pitch">${dots}</div>
       </button>`;
     }).join('');
-
-    app.innerHTML = `<div class="sec-head">
-      <h2>Elige tu formación</h2>
-      <p>Cada sistema afecta al ataque, mediocampo, defensa y los enlaces de química</p>
+    app.innerHTML = `<div class="section-head">
+      <h1>Elige tu formación</h1>
+      <p>El sistema definirá los huecos del once titular y las líneas de química.</p>
     </div>
     <div class="form-grid">${cards}</div>`;
     pintarPicker();
     return;
   }
 
-  let bannerFin = '';
-  if (S.fase === 'fin') {
-    const camp = S.t?.fin === 'campeon';
-    const dg = Number(S.dif_goles || 0);
-    bannerFin = `<div class="fin-banner ${camp ? 'campeon' : ''}">
-      <div>
-        <h2>${camp ? '¡Campeón del torneo!' : `Eliminado en ${esc(RONDAS[S.t?.ronda || 0] || 'torneo')}`}</h2>
-        <p>Rondas ganadas: ${Number(S.t?.ronda || 0)}/5 · Media ${S.media} · Química ${S.quimica || 0} · DG ${dg >= 0 ? '+' : ''}${dg}</p>
-      </div>
-      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-        <div class="fin-pts">${Number(S.puntos || 0)} pts</div>
-        ${S.puede_nombrar ? `<button class="btn btn-gold" onclick="abrirModalNombre()">Poner nombre</button>` : ''}
-        <button class="btn" onclick="ranking()">Ranking</button>
-        <button class="btn btn-gold" onclick="abrirNuevo()">Otro draft</button>
-      </div>
+  if (S.fase === 'draft' || S.fase === 'mister') {
+    app.innerHTML = `<div class="workspace">
+      <div class="col-campo">${campoHtml()}</div>
+      <aside class="col-panel">
+        ${panelResumenHtml()}
+        ${misterBoxHtml()}
+        ${benchResHtml()}
+      </aside>
     </div>`;
+    pintarPicker();
+    return;
   }
 
-  const colDerecha = S.fase === 'partido'
-    ? panelPartidoHtml() + benchResHtml() + misterBoxHtml()
-    : panelResumenHtml() + panelTorneoAccionHtml() + misterBoxHtml() + benchResHtml();
+  if (S.fase === 'torneo') {
+    const tabs = `<div class="view-tabs">
+      <div class="tabs-group">
+        <button type="button" class="tab-btn ${torneoTab === 'previa' ? 'active' : ''}" onclick="torneoTab='previa';pintar()">Previa del partido</button>
+        <button type="button" class="tab-btn ${torneoTab === 'cuadro' ? 'active' : ''}" onclick="torneoTab='cuadro';pintar()">Cuadro del torneo</button>
+        <button type="button" class="tab-btn ${torneoTab === 'plantilla' ? 'active' : ''}" onclick="torneoTab='plantilla';pintar()">Plantilla</button>
+      </div>
+      <button type="button" class="btn btn-play btn-sm" onclick="empezarPartido()">Jugar ${esc(nombreRonda(S.t?.ronda || 0))}</button>
+    </div>`;
 
-  app.innerHTML = `${bannerFin}
-    <div class="workspace">
-      <div class="col-campo">${campoHtml()}</div>
-      <aside class="col-panel">${colDerecha}</aside>
-    </div>
-    ${cuadroHtml()}`;
+    let body = '';
+    if (torneoTab === 'cuadro') {
+      body = lastMatchStripHtml() + cuadroHtml();
+    } else if (torneoTab === 'plantilla') {
+      body = `<div class="workspace">
+        <div class="col-campo">${campoHtml()}</div>
+        <aside class="col-panel">
+          ${panelResumenHtml()}
+          ${misterBoxHtml()}
+          ${benchResHtml()}
+        </aside>
+      </div>`;
+    } else {
+      body = previaHtml();
+    }
 
-  pintarPicker();
+    app.innerHTML = tabs + body;
+    pintarPicker();
+    return;
+  }
+
+  if (S.fase === 'partido') {
+    const lesionActiva = (S.les || []).length > 0;
+    const cambiosRest = Math.max(0, (S.max_cambios || 5) - (S.cambios || 0));
+    const tabs = `<div class="view-tabs">
+      <div class="tabs-group">
+        <button type="button" class="tab-btn ${partidoTab === 'mc' ? 'active' : ''}" onclick="partidoTab='mc';pintar()">
+          Match Center <span class="tab-badge" id="mcLiveMinBadge">${S.p?.min || 0}'</span>
+        </button>
+        <button type="button" class="tab-btn ${partidoTab === 'campo' ? 'active' : ''}" onclick="partidoTab='campo';pintar()">
+          Campo y cambios <span class="tab-badge ${lesionActiva ? 'alert' : ''}">${lesionActiva ? '!' : cambiosRest}</span>
+        </button>
+      </div>
+      ${partidoTab === 'campo'
+        ? `<button type="button" class="btn btn-sm ${vivo ? 'btn-gold' : 'btn-play'}" onclick="togglePlay()">${vivo ? '⏸ Pausar' : '▶ Reanudar'}</button>`
+        : `<span style="font-size:12px;color:var(--txt-dim)">Cambios restantes: <strong style="color:#fff">${cambiosRest}</strong></span>`}
+    </div>`;
+
+    const body = partidoTab === 'campo'
+      ? `<div class="workspace">
+          <div class="col-campo">${campoHtml()}</div>
+          <aside class="col-panel">
+            ${panelResumenHtml()}
+            ${benchResHtml()}
+            ${misterBoxHtml()}
+          </aside>
+        </div>`
+      : matchCenterHtml();
+
+    app.innerHTML = tabs + body;
+    pintarPicker();
+    return;
+  }
+
+  if (S.fase === 'fin') {
+    const esChamp = Boolean(S.t?.campeon);
+    const sub = esChamp
+      ? `¡Has ganado las 5 eliminatorias! Puntuación final: ${Number(S.puntos || 0)} pts`
+      : `Eliminado en ${nombreRonda(S.t?.ronda || 0)} · Rondas ganadas: ${Number(S.rondas_ganadas || 0)}/5 · ${Number(S.puntos || 0)} pts`;
+    const banner = `<section class="fin-banner ${esChamp ? 'champ' : ''}">
+      <div style="font-size:44px;line-height:1">${esChamp ? '🏆' : '🏁'}</div>
+      <h2>${esChamp ? '¡CAMPEÓN DEL TORNEO!' : 'FIN DEL DRAFT'}</h2>
+      <p>${esc(sub)}</p>
+      <div class="fin-actions">
+        ${S.puede_nombrar ? `<button type="button" class="btn btn-gold" onclick="abrirModalNombre()">Guardar en ranking</button>` : ''}
+        ${S.ultimo_partido ? `<button type="button" class="btn" onclick="abrirResumenUltimo()">Último partido</button>` : ''}
+        <button type="button" class="btn" onclick="ranking()">Ranking</button>
+        <button type="button" class="btn btn-gold" onclick="abrirNuevo()">Otro draft</button>
+      </div>
+    </section>`;
+
+    const tabs = `<div class="view-tabs">
+      <div class="tabs-group">
+        <button type="button" class="tab-btn ${torneoTab !== 'plantilla' ? 'active' : ''}" onclick="torneoTab='cuadro';pintar()">Cuadro final</button>
+        <button type="button" class="tab-btn ${torneoTab === 'plantilla' ? 'active' : ''}" onclick="torneoTab='plantilla';pintar()">Tu plantilla</button>
+      </div>
+    </div>`;
+
+    const body = torneoTab === 'plantilla'
+      ? `<div class="workspace">
+          <div class="col-campo">${campoHtml()}</div>
+          <aside class="col-panel">
+            ${panelResumenHtml()}
+            ${misterBoxHtml()}
+            ${benchResHtml()}
+          </aside>
+        </div>`
+      : (lastMatchStripHtml() + cuadroHtml());
+
+    app.innerHTML = banner + tabs + body;
+    pintarPicker();
+  }
 }
 
 /* ---------- Eventos globales ---------- */
 $('btnHome')?.addEventListener('click', () => {
   cerrarModal();
   if (S.fase === 'mister') ocultarMgr = false;
+  if (S.fase === 'draft' && (S.op || []).length > 0 && !S.cap_elegido) ocultarPicker = false;
   pintar();
 });
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
-    if (!$('modal').hidden) { cerrarModal(); return; }
+    const m = $('modal');
+    if (m && !m.hidden) { cerrarModal(); return; }
     if (sel !== null) { cancelarSeleccion(); return; }
-    if (S.fase === 'draft' && S.cap_elegido && typeof S.op_hueco === 'number') {
+    if (S.fase === 'draft' && S.cap_elegido && typeof S.op_hueco === 'number' && !ocultarPicker) {
       cerrarHueco();
     }
   }
